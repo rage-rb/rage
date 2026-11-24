@@ -76,7 +76,6 @@ RSpec.describe Rage::Telemetry::Capacity do
         require "iodine"
         require "#{File.join(rage_lib, "rage/telemetry/capacity.rb")}"
         Iodine.workers = 2
-        Rage::Telemetry::Capacity.enable_event_loop_utilization!
         #{pre_task_code}
         Iodine.on_state(:on_start) do
           #{task_code}
@@ -95,13 +94,13 @@ RSpec.describe Rage::Telemetry::Capacity do
       File.delete(out_path) if out_path && File.exist?(out_path)
     end
 
-    it "returns nil when event loop utilization tracking is off" do
+    it "turns tracking on with the first call and returns a zero baseline" do
       capacity_file = File.join(rage_lib, "rage/telemetry/capacity.rb")
       out = IO.popen([RbConfig.ruby, "-I#{rage_lib}", "-I#{iodine_lib}", "-e",
         "require \"iodine\"\nrequire \"#{capacity_file}\"\n" \
         "p Rage::Telemetry::Capacity.event_loop_utilization"], &:read).strip
 
-      expect(out).to eq("nil")
+      expect(out).to eq("0.0")
     end
 
     it "starts a clean window in forked workers and reports a busy loop while the reactor blocks" do

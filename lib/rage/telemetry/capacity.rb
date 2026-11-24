@@ -24,10 +24,10 @@ module Rage::Telemetry
     # previous {event_loop_utilization} call; the difference between reads
     # yields the utilization window ("since the previous call").
     @last_sample = nil
-    # whether the ELU lifecycle hooks (iodine `:pre_start` / `:enter_child`
-    # state callbacks) were registered; they are installed once, on the first
-    # {enable_event_loop_utilization!} call.
-    @elu_hooks_registered = false
+    # whether ELU tracking was turned on the iodine tracking flag and the
+    # lifecycle hooks (iodine `:pre_start` / `:enter_child` state callbacks)
+    # are set up once, on the first {event_loop_utilization} call.
+    @elu_tracking_enabled = false
 
     class << self
       # Returns the number of established connections currently waiting in the
@@ -47,19 +47,25 @@ module Rage::Telemetry
         accept_queue_depth
       end
 
-      # Opts into event-loop utilization tracking. Call it before the server
-      # starts (e.g. in a config initializer) so forked workers begin with a
-      # fresh measurement window.
+      # Reports how busy the server's event loop has been since the previous
+      # call: `0.0` means fully idle, `1.0` means fully busy.
       #
-      # Calling it more than once does nothing. ELU tracking stays off until
-      # this is called; {event_loop_utilization} returns `nil` while it's off.
+      # A value around 1.0 on a mostly idle server, or a value that stays
+      # close to 1.0 across a burst, is a sign the event loop can't keep up
+      # with the traffic.
       #
-      # @return [true]
-      def enable_event_loop_utilization!
-        Iodine::Perf.elu_enable_idle_time!
-
-        unless @elu_hooks_registered
-          @elu_hooks_registered = true
+      # The first call turns tracking on and only saves the starting point,
+      # returning `0.0`; the following call measures the window between the
+      # two reads.
+      #
+      # Returns `nil` once after a window reset (a clock anomaly) - the
+      # following call measures normally again.
+      #
+      # @return [Float, nil]
+      def event_loop_utilization
+        unless @elu_tracking_enabled
+          @elu_tracking_enabled = true
+          Iodine::Perf.elu_enable_idle_time!
           # start the sample window when the reactor starts, so the first
           # reading doesn't cover the boot interval before the server runs.
           Iodine.on_state(:pre_start) { @last_sample = Iodine::Perf.elu_snapshot }
@@ -69,26 +75,6 @@ module Rage::Telemetry
           Iodine.on_state(:enter_child) { @last_sample = nil }
         end
 
-        true
-      end
-
-      # Reports how busy the server's event loop has been since the previous
-      # call: `0.0` means fully idle, `1.0` means fully busy.
-      #
-      # A gauge around 1.0 on a mostly idle server, or a value that stays
-      # close to 1.0 across a burst, is a sign the event loop can't keep up
-      # with the traffic.
-      #
-      # The very first call after tracking turns on only saves the starting
-      # point and returns `0.0` - when tracking is enabled before the server
-      # starts, the window opens at reactor startup and the first reported
-      # value is already real data.
-      #
-      # Returns `nil` when tracking is off, or once after a window reset (a
-      # clock anomaly) - the following call measures normally again.
-      #
-      # @return [Float, nil]
-      def event_loop_utilization
         idle, elapsed = Iodine::Perf.elu_snapshot
         return nil if idle.nil?
 
