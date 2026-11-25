@@ -76,6 +76,7 @@ class Rage::Cors
     if @allow_credentials
       raise ArgumentError, "Rage::Cors requires you to explicitly list allowed headers when using `allow_credentials: true`" if @allow_headers == "*"
       raise ArgumentError, "Rage::Cors requires you to explicitly list exposed headers when using `allow_credentials: true`" if @expose_headers == "*"
+      raise ArgumentError, "Rage::Cors requires you to explicitly list allowed origins when using `allow_credentials: true`" if origins.include?("*")
     end
 
     @origins = []

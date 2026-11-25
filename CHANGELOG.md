@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [1.29.1] - 2026-11-25
+
+### Fixed
+
+- Reject wildcard CORS origins when `allow_credentials: true` is configured.
+
 ## [1.29.0] - 2026-10-23
 
 ### Added
