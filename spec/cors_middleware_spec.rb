@@ -491,25 +491,22 @@ RSpec.describe Rage::Cors do
       end
     end
 
-    it "sets correct headers" do
-      expect(subject).to eq([200, { "access-control-allow-origin" => "http://localhost:3000", "access-control-allow-credentials" => "true" }, ["test response"]])
+    it "raises an error" do
+      expect { cors }.to raise_error(ArgumentError, /explicitly list allowed origins/)
+    end
+  end
+
+  context "with credentials and mixed wildcard origins" do
+    let(:cors) do
+      described_class.new(app) do
+        allow "localhost:3000", "*",
+          allow_headers: %w(Content-Type),
+          allow_credentials: true
+      end
     end
 
-    context "with preflight requests" do
-      let(:env) { super().merge("REQUEST_METHOD" => "OPTIONS") }
-
-      it "sets correct headers" do
-        expect(subject).to eq([
-          204,
-          {
-            "access-control-allow-origin" => "http://localhost:3000",
-            "access-control-allow-methods" => "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
-            "access-control-allow-headers" => "Content-Type",
-            "access-control-allow-credentials" => "true"
-          },
-          []
-        ])
-      end
+    it "raises an error" do
+      expect { cors }.to raise_error(ArgumentError, /explicitly list allowed origins/)
     end
   end
 
