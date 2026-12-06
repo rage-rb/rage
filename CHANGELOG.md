@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+- Add the `cookie_reader` configuration.
+
 ## [1.29.1] - 2026-11-25
 
 ### Fixed
