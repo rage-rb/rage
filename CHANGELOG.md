@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- [OpenAPI] Resolve application array, set, and hash constants as inline enum values in request and response schemas (#372).
+
 ## [1.29.1] - 2026-11-25
 
 ### Fixed

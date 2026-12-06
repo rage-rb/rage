@@ -58,7 +58,8 @@ RSpec.describe Rage::OpenAPI::Parsers::YAML do
   end
 
   describe ".parse" do
-    subject { described_class.new.parse(yaml) }
+    let(:namespace) { Object }
+    subject { described_class.new(namespace:).parse(yaml) }
 
     context "with scalar values" do
       let(:yaml) do
@@ -269,6 +270,54 @@ RSpec.describe Rage::OpenAPI::Parsers::YAML do
             }
           })
         end
+      end
+    end
+
+    context "with application constants" do
+      let(:namespace) do
+        Module.new.tap do |mod|
+          order_status = Module.new
+          order_status.const_set(:ALL, ["pending", "confirmed", "shipped"].freeze)
+          mod.const_set(:OrderStatus, order_status)
+          mod.const_set(:STATUS_CODES, { pending: 0, confirmed: 1 }.freeze)
+          mod.const_set(:ENABLED_VALUES, [true, false].freeze)
+        end
+      end
+
+      let(:yaml) { "{ status: STATUS_CODES }" }
+
+      it "resolves qualified array constants to string enums" do
+        parser = described_class.new(namespace:)
+        expect(parser.parse("{ status: OrderStatus::ALL }")).to eq({
+          "type" => "object",
+          "required" => ["status"],
+          "properties" => {
+            "status" => { "type" => "string", "enum" => ["pending", "confirmed", "shipped"] }
+          }
+        })
+      end
+
+      it "uses hash keys as enum values" do
+        expect(subject).to eq({
+          "type" => "object",
+          "required" => ["status"],
+          "properties" => {
+            "status" => { "type" => "string", "enum" => %w[pending confirmed] }
+          }
+        })
+      end
+
+      it "infers boolean enums and supports constants inside Array<>" do
+        expect(described_class.new(namespace:).parse("{ values: Array<ENABLED_VALUES> }")).to eq({
+          "type" => "object",
+          "required" => ["values"],
+          "properties" => {
+            "values" => {
+              "type" => "array",
+              "items" => { "type" => "boolean", "enum" => [true, false] }
+            }
+          }
+        })
       end
     end
 
