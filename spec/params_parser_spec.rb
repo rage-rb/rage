@@ -99,6 +99,11 @@ RSpec.describe Rage::ParamsParser do
   context "with json body" do
     let(:json_params) { { id: 5, timestamp: "1539343257", neighbor_ids: [3, 2], valid: true } }
 
+    it "uses the json parser" do
+      expect(described_class).to receive(:parse_json).with(rack_input).and_call_original
+      subject
+    end
+
     it "returns body params" do
       expect(subject).to equal(json_params)
     end
@@ -118,6 +123,11 @@ RSpec.describe Rage::ParamsParser do
 
   context "with urlencoded body" do
     let(:urlencoded_params) { { slug: "SQjG", parent_ids: %w(4 5), valid: "" } }
+
+    it "uses the urlencoded parser" do
+      expect(described_class).to receive(:parse_urlencoded).with(rack_input).and_call_original
+      subject
+    end
 
     it "returns body params" do
       expect(subject).to equal(urlencoded_params)
@@ -147,6 +157,11 @@ RSpec.describe Rage::ParamsParser do
 
   context "with multipart body" do
     let(:multipart_params) { { test_request: "multipart" } }
+
+    it "uses the multipart parser" do
+      expect(described_class).to receive(:parse_multipart).with(rack_input, content_type).and_call_original
+      subject
+    end
 
     it "returns body params" do
       expect(subject).to equal(multipart_params)
