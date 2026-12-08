@@ -3,6 +3,27 @@
 require "rbnacl"
 require "domain_name"
 
+RSpec.describe Rage::Cookies do
+  describe ".parse_cookie_header" do
+    it "returns an empty hash when the header is missing" do
+      expect(described_class.parse_cookie_header(nil)).to eq({})
+    end
+
+    it "parses and unescapes cookie values" do
+      header = "user_id=123; callback_url=https%3A%2F%2Fexample.com"
+
+      expect(described_class.parse_cookie_header(header)).to eq({
+        user_id: "123",
+        callback_url: "https://example.com"
+      })
+    end
+
+    it "uses the first value when a cookie name appears more than once" do
+      expect(described_class.parse_cookie_header("user_id=123; user_id=456")).to eq({ user_id: "123" })
+    end
+  end
+end
+
 RSpec.describe RageController::API do
   subject do
     cookie_header = cookies.map { |k, v| "#{k}=#{v}" }.join("; ")
@@ -11,6 +32,53 @@ RSpec.describe RageController::API do
 
   let(:request_host) { "cookie.test.com" }
   let(:request_env) { { "HTTP_HOST" => request_host } }
+
+  context "with a custom cookie reader" do
+    let(:cookies) { { header_cookie: "header-value" } }
+    let(:reader) { instance_spy(Proc) }
+
+    before do
+      allow(Rage.config).to receive(:cookie_reader).and_return(reader)
+    end
+
+    it "calls the reader lazily with the Rack environment" do
+      cookie_jar = subject.cookies
+      expect(reader).not_to have_received(:call)
+
+      expect(reader).to receive(:call).once.with(subject.__env).and_return({ custom_cookie: "custom-value" })
+
+      expect(cookie_jar[:custom_cookie]).to eq("custom-value")
+      expect(cookie_jar[:header_cookie]).to be_nil
+      expect(cookie_jar.size).to eq(1)
+    end
+
+    it "falls back to the HTTP_COOKIE header when the reader returns nil" do
+      allow(reader).to receive(:call).and_return(nil)
+
+      expect(subject.cookies[:header_cookie]).to eq("header-value")
+    end
+
+    it "preserves writes and deletions made before cookies are loaded" do
+      allow(reader).to receive(:call).and_return({ user_id: "old", discarded: "old", reader_cookie: "value" })
+
+      subject.cookies[:user_id] = "new"
+      subject.cookies.delete(:discarded)
+
+      expect(subject.cookies[:user_id]).to eq("new")
+      expect(subject.cookies[:discarded]).to be_nil
+      expect(subject.cookies[:reader_cookie]).to eq("value")
+    end
+
+    it "keeps cookie state shared with derived jars after loading" do
+      allow(reader).to receive(:call).and_return({ reader_cookie: "value" })
+      permanent_cookies = subject.cookies.permanent
+
+      expect(permanent_cookies[:reader_cookie]).to eq("value")
+      permanent_cookies[:new_cookie] = "new-value"
+
+      expect(subject.cookies[:new_cookie]).to eq("new-value")
+    end
+  end
 
   context "with RbNaCl not loaded" do
     let(:cookies) { {} }
