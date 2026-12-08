@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 - Add the `cookie_reader` configuration.
+- Set default session path.
 
 ## [1.29.1] - 2026-11-25
 

@@ -139,7 +139,7 @@ RSpec.describe RageController::API do
         session_value = cookie_val.match(/#{Rage::Session.key}=(\S+);/)[1]
       end
 
-      expect(session_cookie).to match(/.+; httponly; samesite=lax/i)
+      expect(session_cookie).to match(/.+; path=\/; httponly; samesite=lax/i)
     end
   end
 
