@@ -237,6 +237,68 @@ RSpec.describe Rage::Deferred::Backends::Disk do
 
       expect(task_id.split("-").first.to_i).to be >= before_init + 1
     end
+
+    def wal_record(task_id, task)
+      entry = "add:#{task_id}:0:#{Marshal.dump(task).dump}"
+      "#{Zlib.crc32(entry).to_s(16).rjust(8, "0")}:#{entry}\n"
+    end
+
+    # a write that stopped halfway: the record without its last bytes and its newline
+    def unfinished_record(task_id, task)
+      wal_record(task_id, task).chomp.byteslice(0...-4)
+    end
+
+    context "when the taken-over WAL ends with an unfinished record" do
+      it "cuts it before the first append" do
+        complete_records = wal_record("1733650000-123-1", "task-1") + wal_record("1733650000-123-2", "task-2")
+        wal_path = storage_path.join("#{prefix}0-a")
+        wal_path.binwrite(complete_records + unfinished_record("1733650000-123-3", "task-3"))
+
+        new_task_id = backend.add_task("task-4")
+        pending_task_ids = backend.pending_tasks.map(&:first)
+
+        aggregate_failures do
+          expect(pending_task_ids).to contain_exactly("1733650000-123-1", "1733650000-123-2", new_task_id)
+          expect(wal_path.binread).to eq(complete_records + wal_record(new_task_id, "task-4"))
+        end
+      end
+    end
+
+    context "when a recovered WAL ends with an unfinished record" do
+      it "copies only its complete records" do
+        main_records = wal_record("1733650000-123-1", "task-1")
+        complete_records = wal_record("1733650000-123-2", "task-2")
+        next_wal_records = wal_record("1733650000-123-4", "task-4")
+        # `glob` sorts by name, so `a` is the main WAL, and `b` is copied before `c`
+        main_wal_path = storage_path.join("#{prefix}0-a")
+        main_wal_path.binwrite(main_records)
+        storage_path.join("#{prefix}0-b").binwrite(complete_records + unfinished_record("1733650000-123-3", "task-3"))
+        storage_path.join("#{prefix}0-c").binwrite(next_wal_records)
+
+        pending_task_ids = backend.pending_tasks.map(&:first)
+
+        aggregate_failures do
+          expect(pending_task_ids).to contain_exactly("1733650000-123-1", "1733650000-123-2", "1733650000-123-4")
+          expect(main_wal_path.binread).to eq(main_records + complete_records + next_wal_records)
+        end
+      end
+    end
+
+    context "when another process holds a WAL that ends with an unfinished record" do
+      it "leaves that WAL unchanged" do
+        wal_contents = wal_record("1733650000-123-1", "task-1") + unfinished_record("1733650000-123-2", "task-2")
+        wal_path = storage_path.join("#{prefix}0-a")
+        wal_path.binwrite(wal_contents)
+        # a second open file description conflicts with this lock, as another process does
+        owner = wal_path.open("a+b").tap { |f| f.flock(File::LOCK_EX) }
+
+        backend
+
+        expect(wal_path.binread).to eq(wal_contents)
+      ensure
+        owner&.close
+      end
+    end
   end
 
   describe "dead tasks" do
