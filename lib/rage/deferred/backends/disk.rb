@@ -89,11 +89,63 @@ class Rage::Deferred::Backends::Disk
   end
 
   ##
+  # Finds and removes an unfinished record at the end of a storage file.
+  #
+  # @private
+  module TornTail
+    TAIL_SCAN_CHUNK_SIZE = 8_192
+
+    private
+
+    # Return the byte position after the last complete record.
+    # A complete record ends with a newline.
+    # If the file has an incomplete tail, scan backwards in fixed-size chunks.
+    # Do not parse a record during this scan.
+    # Do not change the file.
+    # Return zero if the file has no complete record.
+    # @param storage [File] an open WAL or dead-task file
+    # @return [Integer] the byte boundary after the last complete record
+    def complete_record_end(storage)
+      storage.seek(0, IO::SEEK_END)
+      end_position = storage.pos
+      return 0 if end_position == 0
+
+      storage.seek(-1, IO::SEEK_END)
+      return end_position if storage.read(1) == "\n"
+
+      position = end_position
+      while position > 0
+        chunk_start = [position - TAIL_SCAN_CHUNK_SIZE, 0].max
+        storage.seek(chunk_start, IO::SEEK_SET)
+        chunk = storage.read(position - chunk_start)
+
+        if (newline_index = chunk.rindex("\n"))
+          return chunk_start + newline_index + 1
+        end
+
+        position = chunk_start
+      end
+
+      0
+    end
+
+    # Remove bytes after the last complete record. An interrupted append can leave these bytes.
+    # @param storage [File] an open WAL or dead-task file, opened for reading and writing
+    # @return [void]
+    def repair_torn_tail(storage)
+      truncate_at = complete_record_end(storage)
+      storage.truncate(truncate_at) if truncate_at < storage.size
+    end
+  end
+
+  ##
   # The write-ahead log holding tasks that are yet to be processed. Every worker owns its own
   # storage file and never reads the files owned by the other workers, except during recovery.
   #
   # @private
   class TasksStorage
+    include TornTail
+
     STORAGE_VERSION = "0"
     STORAGE_SIZE_INCREASE_RATIO = 1.5
 
@@ -111,6 +163,7 @@ class Rage::Deferred::Backends::Disk
       storage_files = @storage_path.glob("#{@storage_prefix}-*").filter_map do |file_path|
         file = file_path.open("a+b")
         if file.flock(File::LOCK_EX | File::LOCK_NB)
+          repair_torn_tail(file)
           sleep 0.01 # reduce contention between workers
           file
         else
@@ -386,6 +439,8 @@ class Rage::Deferred::Backends::Disk
   #
   # @private
   class DeadTasksStorage
+    include TornTail
+
     STORAGE_VERSION = "0"
 
     LOCK_MAX_ATTEMPTS = 20
@@ -396,7 +451,6 @@ class Rage::Deferred::Backends::Disk
 
     ENTRY_OP = "dead_task"
     ENTRY_CRC_HEX_WIDTH = 8
-    TAIL_SCAN_CHUNK_SIZE = 8_192
 
     # Open or create the shared dead-tasks store and its stable lock file.
     # @param path [Pathname] directory in which storage files are kept
@@ -649,38 +703,6 @@ class Rage::Deferred::Backends::Disk
       end
     end
 
-    # Return the byte position after the last complete record.
-    # A complete record ends with a newline.
-    # If the file has an incomplete tail, scan backwards in fixed-size chunks.
-    # Do not parse a record during this scan.
-    # Do not change the file.
-    # Return zero if the file has no complete record.
-    # @param storage [File] an open dead-task file
-    # @return [Integer] the byte boundary after the last complete record
-    def complete_record_end(storage)
-      storage.seek(0, IO::SEEK_END)
-      end_position = storage.pos
-      return 0 if end_position == 0
-
-      storage.seek(-1, IO::SEEK_END)
-      return end_position if storage.read(1) == "\n"
-
-      position = end_position
-      while position > 0
-        chunk_start = [position - TAIL_SCAN_CHUNK_SIZE, 0].max
-        storage.seek(chunk_start, IO::SEEK_SET)
-        chunk = storage.read(position - chunk_start)
-
-        if (newline_index = chunk.rindex("\n"))
-          return chunk_start + newline_index + 1
-        end
-
-        position = chunk_start
-      end
-
-      0
-    end
-
     # Validate the storage frame.
     # Return its task ID and serialized payload.
     # Return `nil` for a malformed frame, invalid CRC, unsupported operation, or empty task ID.
@@ -708,14 +730,6 @@ class Rage::Deferred::Backends::Disk
     # @return [void]
     def sync_storage_directory
       File.open(@storage_path.dirname, File::RDONLY, &:fsync)
-    end
-
-    # Remove bytes after the last complete record. An interrupted append can leave these bytes.
-    # @param storage [File] the store opened for reading and writing
-    # @return [void]
-    def repair_torn_tail(storage)
-      truncate_at = complete_record_end(storage)
-      storage.truncate(truncate_at) if truncate_at < storage.size
     end
 
     # Serialize a task record as a checksummed, newline-delimited entry.
