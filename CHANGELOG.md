@@ -2,7 +2,7 @@
 
 ### Added
 
-- [Telemetry] Add event loop utilization to `Rage::Telemetry::Capacity` reports how busy the server's event loop was since the previous sample (`0.0` idle → `1.0` saturated).
+- [Telemetry] Add `Rage::Telemetry::Capacity.event_loop_utilization_window` for reporting how busy the server's event loop was since the previous sample (`0.0` idle → `1.0` saturated); each window keeps its own sample point, so multiple consumers can sample independently.
 
 - Add the `cookie_reader` configuration.
 - Set default session path.
