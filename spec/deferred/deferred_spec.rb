@@ -13,7 +13,7 @@ RSpec.describe Rage::Deferred do
 
     context "when there are no pending tasks" do
       it "does not schedule any tasks" do
-        allow(backend).to receive(:pending_tasks).and_return([])
+        allow(backend).to receive(:start).and_yield([])
         Rage::Deferred.__load_tasks
         expect(queue).not_to have_received(:schedule)
       end
@@ -27,7 +27,7 @@ RSpec.describe Rage::Deferred do
 
       before do
         allow(Time).to receive(:now).and_return(current_time)
-        allow(backend).to receive(:pending_tasks).and_return([task1, task2, task3])
+        allow(backend).to receive(:start).and_yield([task1, task2, task3])
         Rage::Deferred.__load_tasks
       end
 
@@ -35,6 +35,15 @@ RSpec.describe Rage::Deferred do
         expect(queue).to have_received(:schedule).with("id1", "wrapper1", publish_in: nil)
         expect(queue).to have_received(:schedule).with("id2", "wrapper2", publish_in: 10)
         expect(queue).to have_received(:schedule).with("id3", "wrapper3", publish_in: -5)
+      end
+    end
+
+    context "with the Nil backend" do
+      let(:backend) { Rage::Deferred::Backends::Nil.new }
+
+      it "starts no timer" do
+        expect(Iodine).not_to receive(:run_every)
+        Rage::Deferred.__load_tasks
       end
     end
   end

@@ -8,7 +8,8 @@ require "zlib"
 #
 # * `add_task` - called when a task has to be added to the storage;
 # * `remove_task` - called when a task has to be removed from the storage;
-# * `pending_tasks` - the method should iterate over the underlying storage and return a list of tasks to replay;
+# * `start` - called once when a worker starts; yields the tasks this worker has to run, as a list of
+#   `[task_id, context, publish_at]`, in one or more batches, at once or later;
 # * `add_dead_task` - called when a task has exhausted its retries or aborted them;
 # * `each_dead_task` - yields one record for each task ID that exists when traversal starts;
 #   if multiple records have the same task ID, it yields the newest record;
@@ -22,6 +23,7 @@ require "zlib"
 class Rage::Deferred::Backends::Disk
   def initialize(path:, prefix:, fsync_frequency:)
     @tasks_storage = TasksStorage.new(path:, prefix:, fsync_frequency:)
+    @orphan_scanner = OrphanScanner.new(@tasks_storage, path:, prefix:)
     @dead_tasks_storage = DeadTasksStorage.new(path:, prefix:)
   end
 
@@ -43,6 +45,16 @@ class Rage::Deferred::Backends::Disk
   # Synchronize pending writes to disk immediately, without waiting for the periodic sync timer.
   def flush_tasks
     @tasks_storage.sync!
+  end
+
+  # Yield the tasks left in the storage, then keep looking for the tasks that processes without
+  # a running server leave behind. Those tasks are yielded later, from a scheduled fiber.
+  # @yieldparam tasks [Array<(String, Array, Integer, nil)>] task ID, context, publish_at
+  # @return [void]
+  def start(&block)
+    # boot recovery comes before the first scan
+    block.call(pending_tasks)
+    @orphan_scanner.start(&block)
   end
 
   # Return a list of pending tasks in the storage.
@@ -152,6 +164,8 @@ class Rage::Deferred::Backends::Disk
     DEFAULT_PUBLISH_AT = "0"
     DEFAULT_STORAGE_SIZE_LIMIT = 2_000_000
 
+    ADOPTION_BATCH_SIZE = 100
+
     def initialize(path:, prefix:, fsync_frequency:)
       @storage_path = path
       @storage_prefix = "#{prefix}#{STORAGE_VERSION}"
@@ -215,6 +229,9 @@ class Rage::Deferred::Backends::Disk
       @immediate_tasks_in_queue = 0
       @delayed_tasks = {}
 
+      # a rotation does not start while `merge` copies an orphan WAL into the main WAL
+      @merging = false
+
       # ensure data is written to disk
       @storage_has_changes = false
       Iodine.run_every(@fsync_frequency) do
@@ -258,8 +275,9 @@ class Rage::Deferred::Backends::Disk
         @immediate_tasks_in_queue -= 1
       end
 
-      # rotate the storage once the size is over the limit and all non-delayed tasks are processed
-      rotate_storage if @should_rotate && @immediate_tasks_in_queue == 0
+      # rotate the storage once the size is over the limit and all non-delayed tasks are processed;
+      # a merge holds the rotation back, because the rotation would delete the copied records with the old WAL
+      rotate_storage if @should_rotate && @immediate_tasks_in_queue == 0 && !@merging
     end
 
     # Return a list of pending tasks in the storage.
@@ -272,38 +290,19 @@ class Rage::Deferred::Backends::Disk
         @recovered_storages.each { |storage| recover_tasks(storage.tap(&:rewind)) }
       end
 
-      tasks = {}
-      corrupted_tasks_count = 0
-
-      # find pending tasks in the storage
-      @storage.tap(&:rewind).each_line(chomp: true) do |entry|
-        signature, op, payload = entry[0...8], entry[9...12], entry[9..]
-        next if signature&.empty? || payload&.empty? || op&.empty?
-
-        unless signature == Zlib.crc32(payload).to_s(16).rjust(8, "0")
-          corrupted_tasks_count += 1
-          next
-        end
-
-        if op == "add"
-          task_id = entry[13...entry.index(":", 13).to_i]
-          tasks[task_id] = entry
-        elsif op == "rem"
-          task_id = entry[13..]
-          tasks.delete(task_id)
-        end
-      end
+      # find pending tasks in the storage;
+      # don't pause between the lines: boot runs on the root fiber, where `Fiber.pause` raises
+      tasks, corrupted_tasks_count = wal_entries(@storage.tap(&:rewind))
 
       if corrupted_tasks_count != 0
         puts "WARNING: Detected #{corrupted_tasks_count} corrupted deferred task(s)"
       end
 
       tasks.filter_map do |task_id, entry|
-        _, _, _, serialized_publish_at, serialized_task = entry.split(":", 5)
+        loaded_task = load_entry(task_id, entry)
+        next unless loaded_task
 
-        task = Marshal.load(serialized_task.undump)
-
-        publish_at = (serialized_publish_at == DEFAULT_PUBLISH_AT ? nil : serialized_publish_at.to_i)
+        _, task, publish_at, serialized_task = loaded_task
 
         if publish_at
           @delayed_tasks[task_id] = [serialized_task, publish_at]
@@ -312,11 +311,74 @@ class Rage::Deferred::Backends::Disk
         end
 
         [task_id, task, publish_at]
-
-      rescue ArgumentError, NameError => e
-        puts "ERROR: Can't deserialize the task with id #{task_id}: (#{e.class}) #{e.message}"
-        nil
       end
+    end
+
+    # @return [String] the path of the main WAL
+    # @private
+    def path
+      @storage.path
+    end
+
+    # Copy the pending tasks of a locked orphan WAL into the main WAL, make the copy durable,
+    # delete the orphan WAL, and count its tasks.
+    # A raise before the delete leaves the counts unchanged.
+    # A rotation does not start meanwhile, because it would delete the copied records with the old WAL.
+    # @param file [File] the orphan WAL, locked by this process
+    # @return [Array<(String, Object, Integer, nil)>] task ID, task, publish_at
+    # @private
+    def merge(file)
+      @merging = true
+
+      repair_torn_tail(file)
+
+      entries, corrupted_count = wal_entries(file.tap(&:rewind)) do |line_number|
+        # let the worker serve requests while it parses a large WAL
+        Fiber.pause if (line_number % ADOPTION_BATCH_SIZE) == 0
+      end
+
+      if corrupted_count != 0
+        puts "WARNING: Detected #{corrupted_count} corrupted deferred task(s)"
+      end
+
+      loaded_tasks = []
+
+      entries.each_slice(ADOPTION_BATCH_SIZE) do |batch|
+        lines = batch.filter_map do |task_id, entry|
+          loaded_task = load_entry(task_id, entry)
+          next unless loaded_task
+
+          loaded_tasks << loaded_task
+          "#{entry}\n"
+        end
+
+        # inside `Fiber.blocking`, `write` and `flush` are direct system calls that raise on error;
+        # the size limit stays as it is, so the WAL rotates as usual
+        Fiber.blocking do
+          write_to_storage(lines.join)
+          @storage.flush
+        end
+
+        Fiber.pause
+      end
+
+      Fiber.blocking { sync! }
+
+      # unlink first, so that no process can lock the file while it still has a name
+      File.unlink(file.path)
+      file.close
+
+      loaded_tasks.map do |task_id, task, publish_at, serialized_task|
+        if publish_at
+          @delayed_tasks[task_id] = [serialized_task, publish_at]
+        else
+          @immediate_tasks_in_queue += 1
+        end
+
+        [task_id, task, publish_at]
+      end
+    ensure
+      @merging = false
     end
 
     # Synchronize the active WAL, then its directory.
@@ -328,6 +390,55 @@ class Rage::Deferred::Backends::Disk
     end
 
     private
+
+    # Parse a WAL and keep the newest `add` entry of each task that was not removed.
+    # @param storage [File] the WAL, positioned at its start
+    # @yield [line_number] optional; called before each line is parsed
+    # @yieldparam line_number [Integer] the number of the line, starting from 1
+    # @return [Array<(Hash{String => String}, Integer)>] the entries by task ID and the number of corrupted entries
+    def wal_entries(storage)
+      entries = {}
+      corrupted_count = 0
+
+      storage.each_line(chomp: true).with_index(1) do |entry, line_number|
+        yield line_number if block_given?
+
+        signature, op, payload = entry[0...8], entry[9...12], entry[9..]
+        next if signature&.empty? || payload&.empty? || op&.empty?
+
+        unless signature == Zlib.crc32(payload).to_s(16).rjust(8, "0")
+          corrupted_count += 1
+          next
+        end
+
+        if op == "add"
+          task_id = entry[13...entry.index(":", 13).to_i]
+          entries[task_id] = entry
+        elsif op == "rem"
+          task_id = entry[13..]
+          entries.delete(task_id)
+        end
+      end
+
+      [entries, corrupted_count]
+    end
+
+    # Load the task of an `add` entry.
+    # Log a task that fails to load, and return `nil` for it.
+    # @param task_id [String]
+    # @param entry [String] the `add` entry without its newline
+    # @return [Array<(String, Object, Integer, String)>, nil] task ID, task, publish_at, serialized task
+    def load_entry(task_id, entry)
+      _, _, _, serialized_publish_at, serialized_task = entry.split(":", 5)
+
+      task = Marshal.load(serialized_task.undump)
+      publish_at = (serialized_publish_at == DEFAULT_PUBLISH_AT ? nil : serialized_publish_at.to_i)
+
+      [task_id, task, publish_at, serialized_task]
+    rescue ArgumentError, NameError, TypeError => e
+      puts "ERROR: Can't deserialize the task with id #{task_id}: (#{e.class}) #{e.message}"
+      nil
+    end
 
     # Call `fsync` on the storage directory, so that the directory entry of a new WAL file is durable.
     # @return [void]
@@ -427,6 +538,153 @@ class Rage::Deferred::Backends::Disk
       path = storage.path
       storage.close
       File.unlink(path) if File.exist?(path)
+    end
+  end
+
+  ##
+  # Finds the WALs that no process holds and has the tasks storage merge them. A WAL whose adoption
+  # failed stays locked, and the scanner tries it again after a pause that grows with each failure.
+  #
+  # @private
+  class OrphanScanner
+    SCAN_INTERVAL = 30_000 # ms
+    RETRY_PAUSE = 60 # seconds
+    MAX_RETRY_PAUSE = 300 # seconds
+
+    # @param tasks_storage [TasksStorage] the storage that merges the WALs
+    # @param path [Pathname] the storage directory
+    # @param prefix [String] the prefix of the storage files
+    def initialize(tasks_storage, path:, prefix:)
+      @tasks_storage = tasks_storage
+      @storage_path = path
+      @storage_prefix = "#{prefix}#{TasksStorage::STORAGE_VERSION}"
+
+      # a scan that starts while an adoption runs does nothing
+      @running = false
+      # a path maps to `{ file:, failures:, retry_at: }`, where `file` is `nil` if the open or lock raised
+      @failed_sources = {}
+    end
+
+    # Scan on a timer, in one worker per server.
+    # @yieldparam tasks [Array<(String, Array, Integer, nil)>] task ID, context, publish_at
+    # @return [void]
+    def start(&block)
+      Rage::Internal.pick_a_worker(purpose: "deferred-adoption") do
+        Iodine.run_every(SCAN_INTERVAL) do
+          next if Iodine.stopping? || @running
+
+          files = take_files
+          adopt_files(files, &block) unless files.empty?
+        rescue => e
+          # the scan runs in a timer callback, where an error that nothing rescues reaches only Iodine's log
+          puts "ERROR: Failed to scan for orphan deferred tasks: #{e.class} (#{e.message})"
+        end
+      end
+    end
+
+    private
+
+    # Return the due failed sources and the new orphan WALs this process could lock.
+    # Run on the caller's fiber, with no yield.
+    # @return [Array<File>] the taken files, locked by this process
+    def take_files
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      taken_files = []
+      candidates = {} # path => failures so far
+
+      @failed_sources.each do |path, source|
+        next if source[:retry_at] > now
+
+        if source[:file]
+          taken_files << source[:file]
+        else
+          candidates[path] = source[:failures]
+          @failed_sources.delete(path)
+        end
+      end
+
+      main_storage_path = @tasks_storage.path
+      @storage_path.glob("#{@storage_prefix}-*").each do |path|
+        path = path.to_s
+        next if path == main_storage_path || @failed_sources.has_key?(path) || candidates.has_key?(path)
+        candidates[path] = 0
+      end
+
+      candidates.each do |path, failures|
+        file = take_file(path, failures)
+        taken_files << file if file
+      end
+
+      taken_files
+    end
+
+    # Merge the taken files into the main WAL in a scheduled fiber, then call the block once with their tasks.
+    # A file that raises stays locked as a failed source. Stop at shutdown.
+    # @param files [Array<File>] the taken files
+    # @yieldparam tasks [Array<(String, Array, Integer, nil)>] task ID, context, publish_at
+    # @return [void]
+    def adopt_files(files, &block)
+      @running = true
+
+      Fiber.schedule do
+        adopted_tasks = []
+
+        files.each do |file|
+          break if Iodine.stopping?
+
+          path = file.path
+
+          begin
+            adopted_tasks.concat(@tasks_storage.merge(file))
+            @failed_sources.delete(path)
+          rescue => e
+            puts "ERROR: Failed to adopt deferred tasks from #{path}: (#{e.class}) #{e.message}"
+            record_failed_source(path, file, (@failed_sources.dig(path, :failures) || 0) + 1)
+          end
+        end
+
+        block.call(adopted_tasks) unless adopted_tasks.empty?
+      rescue => e
+        puts "ERROR: Failed to adopt deferred tasks: (#{e.class}) #{e.message}"
+      ensure
+        @running = false
+      end
+    end
+
+    # Open and lock an orphan WAL without waiting.
+    # Return `nil` for a file that is gone or that another process holds.
+    # @param path [String]
+    # @param failures [Integer] the failed attempts on this path so far
+    # @return [File, nil]
+    def take_file(path, failures)
+      # `r+b` fails on a missing file instead of creating an empty one
+      file = File.open(path, "r+b")
+
+      # `nlink` is zero if the owner deleted the file after the open
+      unless file.flock(File::LOCK_EX | File::LOCK_NB) && !file.stat.nlink.zero?
+        file.close
+        return
+      end
+
+      file
+    rescue Errno::ENOENT
+      nil
+    rescue SystemCallError => e
+      file&.close
+      puts "ERROR: Failed to open deferred task storage #{path}: (#{e.class}) #{e.message}"
+      record_failed_source(path, nil, failures + 1)
+      nil
+    end
+
+    # Remember a source whose adoption failed, and when to try it again.
+    # @param path [String]
+    # @param file [File, nil] the locked file, or `nil` if the open or lock raised
+    # @param failures [Integer] the failed attempts on this path, the current one included
+    def record_failed_source(path, file, failures)
+      retry_pause = [RETRY_PAUSE * 2**(failures - 1), MAX_RETRY_PAUSE].min
+      retry_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + retry_pause
+
+      @failed_sources[path] = { file:, failures:, retry_at: }
     end
   end
 

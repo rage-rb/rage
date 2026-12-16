@@ -600,10 +600,12 @@ RSpec.describe Rage::Deferred::DeadTask do
     end
 
     context "when the server is not running" do
-      it "warns that a restart is needed" do
+      it "warns that a running server can pick up the task" do
         allow(Iodine).to receive(:running?).and_return(false)
 
-        expect { entry.retry }.to output("Dead task #{id} was retried; server restart is required.\n").to_stderr
+        expect { entry.retry }.to output(
+          "Dead task #{id} was retried; a running server can pick up the task after this process exits.\n"
+        ).to_stderr
       end
     end
 
