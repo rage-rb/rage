@@ -84,24 +84,18 @@ class Rage::OpenAPI::Parsers::YAML
     values = values.map { |value| value.is_a?(Symbol) ? value.to_s : value }
     types = values.map do |value|
       if value.is_a?(String)
-        "string"
+        "String"
       elsif value.is_a?(Integer)
-        "integer"
+        "Integer"
       elsif value.is_a?(TrueClass) || value.is_a?(FalseClass)
-        "boolean"
+        "Boolean"
       elsif value.is_a?(Float)
-        "number"
+        "Float"
       end
     end.uniq
 
     spec = if types.length == 1
-      case types.first
-      when "string" then { "type" => "string" }
-      when "integer" then { "type" => "integer" }
-      when "boolean" then { "type" => "boolean" }
-      when "number" then { "type" => "number", "format" => "float" }
-      else {}
-      end
+      Rage::OpenAPI.__type_to_spec(types.first) || {}
     else
       {}
     end
