@@ -10,8 +10,7 @@ class Rage::Deferred::Backends::Nil
   def remove_task(_)
   end
 
-  def pending_tasks
-    []
+  def start
   end
 
   def add_dead_task(_, _, _, **)
