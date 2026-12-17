@@ -195,6 +195,24 @@ class Rage::Configuration
     end
     @renderers[name] = RendererEntry.new(block)
   end
+
+  # Set a custom cookie reader. The reader is called when cookies are first accessed, and receives the Rack
+  # environment for the current request. It should return a hash with symbol cookie names and unescaped string values.
+  # Returning `nil` makes Rage parse the `HTTP_COOKIE` Rack environment entry using {Rage::Cookies.parse_cookie_header}.
+  #
+  # @param reader [#call, nil] a callable object that returns the cookies available to the request
+  # @example Read cookies from custom request state
+  #   config.cookie_reader = proc do |env|
+  #     env["my_app.cookie_store"]&.cookies_for(env)
+  #   end
+  def cookie_reader=(reader)
+    @cookie_reader = reader
+  end
+
+  # @private
+  def cookie_reader
+    @cookie_reader
+  end
   # @!endgroup
 
   # @!group Middleware Configuration

@@ -151,7 +151,7 @@ class Rage::Session
       read_session.clear
     end
 
-    @cookies[self.class.key] = { httponly: true, same_site: :lax, value: read_session.to_json }
+    @cookies[self.class.key] = { httponly: true, same_site: :lax, value: read_session.to_json, path: "/" }
   end
 
   def read_session

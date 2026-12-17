@@ -14,11 +14,11 @@ class Rage::ParamsParser
     end
 
     request_params = if content_type&.start_with?("application/json")
-      json_parse(env["rack.input"].tap { |io| io.rewind }.read)
+      parse_json(env["rack.input"])
     elsif content_type&.start_with?("application/x-www-form-urlencoded") || content_type.nil?
-      Iodine::Rack::Utils.parse_urlencoded_nested_query(env["rack.input"].tap { |io| io.rewind }.read)
+      parse_urlencoded(env["rack.input"])
     elsif content_type&.start_with?("multipart/form-data")
-      Iodine::Rack::Utils.parse_multipart(env["rack.input"], content_type)
+      parse_multipart(env["rack.input"], content_type)
     end
 
     if request_params && !query_params
@@ -33,6 +33,20 @@ class Rage::ParamsParser
 
   rescue
     raise Rage::Errors::BadRequest
+  end
+
+  def self.parse_json(input)
+    input.rewind
+    json_parse(input.read)
+  end
+
+  def self.parse_urlencoded(input)
+    input.rewind
+    Iodine::Rack::Utils.parse_urlencoded_nested_query(input.read)
+  end
+
+  def self.parse_multipart(input, content_type)
+    Iodine::Rack::Utils.parse_multipart(input, content_type)
   end
 
   if defined?(::FastJsonparser)
