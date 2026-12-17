@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+
+- [OpenAPI] Resolve application array, set, and hash constants as inline enum values in request and response schemas (#419).
 - Add the `cookie_reader` configuration.
 - Set default session path.
 
