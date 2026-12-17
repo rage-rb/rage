@@ -60,6 +60,7 @@ end
 # ```ruby
 # cookies[:user_id] = {
 #   value: "12345",
+#   path: "/users",
 #   expires: 1.year.from_now,
 #   secure: true,
 #   httponly: true,
@@ -191,7 +192,7 @@ class Rage::Cookies
   #
   # @param key [Symbol]
   # @param value [String, Hash]
-  # @option value [String] :path
+  # @option value [String] :path ("/")
   # @option value [Boolean] :secure
   # @option value [Boolean] :httponly
   # @option value [nil, :none, :lax, :strict] :same_site
@@ -206,7 +207,7 @@ class Rage::Cookies
     unless value.is_a?(Hash)
       serialized_value = @jar.dump(value)
       @request_cookies[key] = serialized_value
-      Rack::Utils.set_cookie_header!(@headers, key, { value: serialized_value, expires: @expires })
+      Rack::Utils.set_cookie_header!(@headers, key, { value: serialized_value, expires: @expires, path: "/" })
       return
     end
 
@@ -225,6 +226,7 @@ class Rage::Cookies
     serialized_value = @jar.dump(value[:value])
     Rack::Utils.set_cookie_header!(@headers, key, {
       **value,
+      path: value[:path] || "/",
       value: serialized_value,
       domain: processed_domain,
       expires: value[:expires] || @expires

@@ -312,19 +312,24 @@ RSpec.describe RageController::API do
       end
     end
 
-    it "correctly sets string values" do
+    it "sets scalar values with a root path by default" do
       subject.cookies[:user_id] = 100
 
       expect(response_cookies.size).to eq(1)
-      expect(response_cookies[:user_id]).to eq("100")
+      expect(response_cookies[:user_id]).to eq("100; path=/")
     end
 
-    it "correctly sets hash values" do
+    it "sets hash values with a root path by default" do
       subject.cookies[:user_id] = { value: 100 }
-      expect(response_cookies[:user_id]).to eq("100")
+      expect(response_cookies[:user_id]).to eq("100; path=/")
     end
 
-    it "correctly sets hash values" do
+    it "uses the default path when a hash value provides a nil path" do
+      subject.cookies[:user_id] = { value: 100, path: nil }
+      expect(response_cookies[:user_id]).to eq("100; path=/")
+    end
+
+    it "allows hash values to override the default path" do
       subject.cookies[:user_id] = {
         path: "/users",
         secure: true,
@@ -342,14 +347,14 @@ RSpec.describe RageController::API do
       subject.cookies[:session_id] = 3
 
       expect(response_cookies.size).to eq(3)
-      expect(response_cookies[:user_id]).to eq("1")
-      expect(response_cookies[:account_id]).to eq("2")
-      expect(response_cookies[:session_id]).to eq("3")
+      expect(response_cookies[:user_id]).to eq("1; path=/")
+      expect(response_cookies[:account_id]).to eq("2; path=/")
+      expect(response_cookies[:session_id]).to eq("3; path=/")
     end
 
     it "escapes data" do
       subject.cookies[:data] = { user_id: 1, account_id: "2" }.to_json
-      expect(response_cookies[:data]).to eq("%7B%22user_id%22%3A1%2C%22account_id%22%3A%222%22%7D")
+      expect(response_cookies[:data]).to eq("%7B%22user_id%22%3A1%2C%22account_id%22%3A%222%22%7D; path=/")
     end
 
     it "reuses the same Set-Cookie key" do
@@ -367,7 +372,7 @@ RSpec.describe RageController::API do
           value: 120
         }
 
-        expect(response_cookies[:user_id]).to eq("120; domain=test.com")
+        expect(response_cookies[:user_id]).to eq("120; domain=test.com; path=/")
       end
     end
 
@@ -378,7 +383,7 @@ RSpec.describe RageController::API do
           value: 120
         }
 
-        expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com")
+        expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com; path=/")
       end
 
       context "when request host includes a port" do
@@ -390,7 +395,7 @@ RSpec.describe RageController::API do
             value: 120
           }
 
-          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com")
+          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com; path=/")
         end
       end
 
@@ -403,7 +408,7 @@ RSpec.describe RageController::API do
             value: 120
           }
 
-          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com")
+          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com; path=/")
         end
       end
 
@@ -416,7 +421,7 @@ RSpec.describe RageController::API do
             value: 120
           }
 
-          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com")
+          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com; path=/")
         end
       end
 
@@ -434,7 +439,7 @@ RSpec.describe RageController::API do
             value: 120
           }
 
-          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com")
+          expect(response_cookies[:user_id]).to eq("120; domain=cookie.test.com; path=/")
         end
       end
     end
@@ -446,7 +451,7 @@ RSpec.describe RageController::API do
           value: 120
         }
 
-        expect(response_cookies[:user_id]).to eq("120; domain=test.com")
+        expect(response_cookies[:user_id]).to eq("120; domain=test.com; path=/")
       end
 
       context "when request uses SERVER_NAME fallback" do
@@ -463,7 +468,7 @@ RSpec.describe RageController::API do
             value: 120
           }
 
-          expect(response_cookies[:user_id]).to eq("120; domain=test.com")
+          expect(response_cookies[:user_id]).to eq("120; domain=test.com; path=/")
         end
       end
     end
@@ -471,38 +476,38 @@ RSpec.describe RageController::API do
     context "with permanent cookies" do
       it "correctly sets permanent cookies" do
         subject.cookies.permanent[:user_id] = 333
-        expect(response_cookies[:user_id]).to match(/333; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
+        expect(response_cookies[:user_id]).to match(/333; path=\/; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
       end
 
       it "correctly sets permanent cookies with hash values" do
         subject.cookies.permanent[:user_id] = { value: 444 }
-        expect(response_cookies[:user_id]).to match(/444; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
+        expect(response_cookies[:user_id]).to match(/444; path=\/; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
       end
 
       it "correctly sets permanent cookies with encrypted values" do
         allow(Rage.config).to receive(:secret_key_base).and_return("b7ef8f0824ffbddb85818fb6898546a1")
 
         subject.cookies.encrypted.permanent[:user_id] = "secret"
-        expect(response_cookies[:user_id]).to match(/\S+; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
+        expect(response_cookies[:user_id]).to match(/\S+; path=\/; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
       end
 
       it "correctly sets permanent cookies with signed values" do
         allow(Rage.config).to receive(:secret_key_base).and_return("b7ef8f0824ffbddb85818fb6898546a1")
 
         subject.cookies.signed.permanent[:user_id] = "secret"
-        expect(response_cookies[:user_id]).to match(/00\.\S+\.\S+; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
+        expect(response_cookies[:user_id]).to match(/00\.\S+\.\S+; path=\/; expires=\w{3}, \d{2} \w{3} #{Time.now.year + 20} \d{2}:\d{2}:\d{2} GMT/)
       end
 
       it "doesn't override expiration date" do
         subject.cookies.permanent[:user_id] = { value: 444, expires: Time.now }
-        expect(response_cookies[:user_id]).to match(/444; expires=\w{3}, \d{2} \w{3} #{Time.now.year} \d{2}:\d{2}:\d{2} GMT/)
+        expect(response_cookies[:user_id]).to match(/444; path=\/; expires=\w{3}, \d{2} \w{3} #{Time.now.year} \d{2}:\d{2}:\d{2} GMT/)
       end
 
       it "resets expiration flag" do
         subject.cookies.permanent[:user_id] = 555
         subject.cookies[:account_id] = 2
 
-        expect(response_cookies[:account_id]).to eq("2")
+        expect(response_cookies[:account_id]).to eq("2; path=/")
       end
     end
   end
