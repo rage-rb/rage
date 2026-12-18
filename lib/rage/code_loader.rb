@@ -3,9 +3,16 @@
 require "zeitwerk"
 
 class Rage::CodeLoader
+  BACKGROUND_RELOAD_INTERVAL = 1_000
+  private_constant :BACKGROUND_RELOAD_INTERVAL
+
+  # @private
+  Watch = Struct.new(:paths, :snapshot, :callback)
+
   def initialize
     @reloading = false
     @autoload_path = Rage.root.join("app")
+    @watches = {}
   end
 
   def setup
@@ -20,6 +27,7 @@ class Rage::CodeLoader
     # instead of Controllers::PagesController
     @loader.collapse("#{Rage.root}/app/*")
     @loader.enable_reloading if enable_reloading
+    @reloading_enabled = enable_reloading
     @loader.setup
     @loader.eager_load if enable_eager_loading
 
@@ -31,6 +39,7 @@ class Rage::CodeLoader
     return unless @loader
 
     @reloading = true
+    @reload_in_progress = true
     @loader.reload
 
     Rage.__router.reset_routes
@@ -38,6 +47,31 @@ class Rage::CodeLoader
 
     reload_components
     Rage.config.run_hooks_for(:after_reload)
+    run_watch_callbacks
+  ensure
+    @reload_in_progress = false
+  end
+
+  # @private
+  # Development only. Watch the files and call the block after a reload in which any of them changed.
+  # The files are also checked in the background, so that changes are picked up even if the server receives no requests.
+  # Registering a watch with an existing ID replaces the previous one.
+  #
+  # @param id [Object] the watch ID
+  # @param paths [Array<String>] the files to watch
+  # @yieldparam changed_paths [Array<String>] the changed files; deleted files are included
+  def watch_for_reload(id:, paths:, &callback)
+    return unless @loader
+
+    @watches[id] = Watch.new(paths, snapshot(paths), callback)
+    start_background_reload if @reloading_enabled
+  end
+
+  # @private
+  # Whether the constant is managed by the code loader and will be reloaded.
+  # @return [Boolean, nil] `nil` if the code loader is not set up (e.g. in Rails mode)
+  def reloadable?(cpath)
+    @loader&.unloadable_cpath?(cpath)
   end
 
   # in Rails mode - reset the routes; everything else will be done by Rails
@@ -73,6 +107,56 @@ class Rage::CodeLoader
   end
 
   private
+
+  def snapshot(paths)
+    paths.to_h { |path| [path, File.exist?(path) ? File.mtime(path) : nil] }
+  end
+
+  def watches_changed?
+    @watches.each_value.any? { |watch| snapshot(watch.paths) != watch.snapshot }
+  end
+
+  # call the callbacks of the watches whose files changed
+  def run_watch_callbacks
+    # a callback can replace its own watch, e.g. when a daemon restarts with the reloaded class
+    @watches.values.each do |watch|
+      current = snapshot(watch.paths)
+      next if current == watch.snapshot
+
+      changed_paths = current.filter_map { |path, mtime| path if mtime != watch.snapshot[path] }
+      # update the snapshot first, so that a failed callback is retried only when the files change again
+      watch.snapshot = current
+      watch.callback.call(changed_paths)
+    rescue => e
+      Rage.logger.error("Reload callback failed with exception: #{e.class} (#{e.message}):\n#{e.backtrace.join("\n")}")
+      Rage::Errors.report(e)
+    end
+  end
+
+  # If a background reload fails, the request-time change tracking is left as is,
+  # so that the next request retries the reload and renders the error.
+  def start_background_reload
+    return if @background_reload_started
+    @background_reload_started = true
+
+    Iodine.run_every(BACKGROUND_RELOAD_INTERVAL) do
+      next if @reload_in_progress || !watches_changed?
+
+      # don't retry a failed reload until the files change again
+      watched_state = @watches.transform_values { |watch| snapshot(watch.paths) }
+      next if watched_state == @failed_watched_state
+
+      begin
+        reload
+        @failed_watched_state = nil
+        # the whole application has been reloaded - sync the request-time change tracking
+        check_updated!
+      rescue ScriptError, StandardError => e
+        @failed_watched_state = watched_state
+        Rage.logger.error("Failed to reload code: #{e.class} (#{e.message})")
+      end
+    end
+  end
 
   def configure_components
     if Rage.env.development? && (Rage.config.deferred.configured? || Rage.config.deferred.has_default_disk_storage?)

@@ -5,6 +5,7 @@
 - [OpenAPI] Resolve application array, set, and hash constants as inline enum values in request and response schemas (#419).
 - Add the `cookie_reader` configuration.
 - Set default session path.
+- [Daemon] Reload daemons in development when their source files change (#418).
 
 ## [1.29.1] - 2026-11-25
 
