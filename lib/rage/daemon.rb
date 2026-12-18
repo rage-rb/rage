@@ -10,6 +10,7 @@
 # - If a daemon exits or crashes, Rage restarts it with exponential backoff
 # - If a worker process dies, Rage restarts the daemon in another worker
 # - On server shutdown, daemons are gracefully stopped
+# - In development, a daemon is restarted with the updated code when its source file changes
 #
 # ## Defining a Daemon
 #
@@ -111,6 +112,9 @@ class Rage::Daemon
   BACKOFF_RESET_INTERVAL = 30
   private_constant :BACKOFF_RESET_INTERVAL
 
+  STARTED_DAEMONS = {}.compare_by_identity
+  private_constant :STARTED_DAEMONS
+
   class << self
     # @private
     attr_accessor :__level
@@ -156,10 +160,91 @@ class Rage::Daemon
       end
     end
 
+    # @private
+    # Stop the daemon without restarting it.
+    def __stop
+      @__stopping = true
+      @__fiber&.kill
+    end
+
+    # @private
+    def __running?
+      !!@__fiber&.alive?
+    end
+
+    # @private
+    # Stop all daemons started in the current process.
+    def __stop_all
+      STARTED_DAEMONS.each_key(&:__stop)
+      STARTED_DAEMONS.clear
+    end
+
+    # @private
+    # Start the registered daemons.
+    def __boot
+      klasses = Rage.config.daemons.klasses
+      klasses.each(&:__perform)
+
+      return unless Rage.env.development? && klasses.any?
+
+      klasses.each do |klass|
+        if klass.name && Rage.code_loader.reloadable?(klass.name) == false
+          Rage.logger.info("Daemon is not managed by the code loader and won't be reloaded; restart the server to apply changes", daemon: klass.name)
+        end
+      end
+    end
+
+    # @private
+    # Development only. Restart the daemon with the reloaded class after its source files changed.
+    # If the reloaded class fails to load, the previous version keeps running.
+    # @param changed_paths [Array<String>]
+    def __reload(changed_paths)
+      if changed_paths.any? { |path| !File.exist?(path) }
+        Rage.logger.warn("A source file of the daemon was deleted, keeping the previous version running", daemon: name)
+        return
+      end
+
+      new_klass = begin
+        Object.const_get(name)
+      rescue ScriptError, StandardError => e
+        Rage.logger.error("Failed to reload daemon, keeping the previous version running: #{e.class} (#{e.message}):\n#{e.backtrace.join("\n")}", daemon: name)
+        Rage::Errors.report(e)
+        return
+      end
+
+      if !new_klass.is_a?(Class) || !new_klass.ancestors.include?(Rage::Daemon)
+        Rage.logger.error("Failed to reload daemon, keeping the previous version running: `#{name}` no longer inherits `Rage::Daemon`", daemon: name)
+        return
+      end
+
+      return if new_klass.equal?(self) # the class wasn't reloaded
+
+      if (new_klass.__level || :node) != (__level || :node)
+        Rage.logger.warn("Scope of the daemon changed; restart the server to apply it", daemon: name)
+      end
+
+      Rage.logger.info("Reloading daemon", daemon: name)
+      __stop
+      STARTED_DAEMONS.delete(self)
+
+      klasses = Rage.config.daemons.klasses
+      index = klasses.index { |klass| klass.equal?(self) }
+      klasses[index] = new_klass if index
+
+      # call `__execute` directly - the daemon already runs in this process and
+      # `Rage::Internal.pick_a_worker` would fail to re-acquire the lock held by the previous version;
+      # the new class replaces this class's watch on start
+      new_klass.__send__(:__execute)
+    end
+
     private
 
     def __execute
-      f = Fiber.schedule do
+      __watch_for_reload if Rage.env.development? && name
+
+      STARTED_DAEMONS[self] = true
+
+      @__fiber = Fiber.schedule do
         backoff = INITIAL_BACKOFF
 
         Rage.logger.with_context(daemon: name) do
@@ -189,12 +274,17 @@ class Rage::Daemon
           end
         end
       end
-
-      Iodine.on_state(:start_shutdown) do
-        @__stopping = true
-        f.kill
-      end
     end # class << self
+
+    # watch the daemon's own file and the files of its parent daemon classes, but not included modules
+    def __watch_for_reload
+      paths = ancestors.take_while { |ancestor| !ancestor.equal?(Rage::Daemon) }.filter_map do |ancestor|
+        Object.const_source_location(ancestor.name)&.first if ancestor.is_a?(Class) && ancestor.name
+      end
+      return if paths.empty?
+
+      Rage.code_loader.watch_for_reload(id: [:daemon, name], paths: paths.uniq) { |changed_paths| __reload(changed_paths) }
+    end
 
     def __cleanup(instance)
       instance.cleanup if instance.respond_to?(:cleanup)
@@ -240,5 +330,9 @@ end
 
 Iodine.on_state(:on_start) do
   Fiber.set_scheduler(Rage::FiberScheduler.new) unless Fiber.scheduler
-  Rage.config.daemons.klasses.each { |klass| klass.__perform }
+  Rage::Daemon.__boot
+end
+
+Iodine.on_state(:start_shutdown) do
+  Rage::Daemon.__stop_all
 end
