@@ -44,6 +44,7 @@ module Rage::Cable
     end
 
     protocol = __protocol_for(protocol || Rage.config.cable.protocol)
+    __namespace_registry.register(namespace, protocol)
 
     unless __protocols.include?(protocol)
       __protocols << protocol.tap(&:init)
@@ -91,6 +92,11 @@ module Rage::Cable
   # @private
   def self.__protocols
     @__protocols ||= []
+  end
+
+  # @private
+  def self.__namespace_registry
+    @__namespace_registry ||= NamespaceRegistry.new
   end
 
   # @private
@@ -248,6 +254,7 @@ require_relative "protocols/actioncable_v1_json"
 require_relative "protocols/raw_web_socket_json"
 require_relative "channel"
 require_relative "connection"
+require_relative "namespace_registry"
 require_relative "router"
 require_relative "remote_disconnect"
 

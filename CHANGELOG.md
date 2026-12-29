@@ -7,6 +7,10 @@
 - Set default session path.
 - [Daemon] Reload daemons in development when their source files change (#418).
 
+### Fixed
+
+- [Cable] Enforce namespace isolation and reject registering the same namespace with different protocols.
+
 ## [1.29.1] - 2026-11-25
 
 ### Fixed
