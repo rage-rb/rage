@@ -4,7 +4,8 @@ RSpec.describe Rage::Deferred::Backends::Disk do
   let(:storage_path) { Pathname.new(Dir.mktmpdir) }
   let(:prefix) { "test_prefix" }
   let(:fsync_frequency) { 100 }
-  let(:backend) { described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency) }
+  let(:adopt_orphaned_tasks) { true }
+  let(:backend) { described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:) }
   let(:tasks_storage) { backend.instance_variable_get(:@tasks_storage) }
 
   after do
@@ -35,7 +36,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
       nested_path = storage_path.join("a/b")
       expect(nested_path).not_to exist
 
-      described_class.new(path: nested_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      described_class.new(path: nested_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
 
       expect(nested_path).to exist
     end
@@ -199,7 +200,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
 
       storage.flock(File::LOCK_UN)
 
-      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
       task_id = backend.add_task(task)
 
       expect(task_id.split("-").first.to_i).to be > future_timestamps.max
@@ -220,7 +221,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
         recovered_storage.flock(File::LOCK_UN)
       end
 
-      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
       task_id = backend.add_task(task)
 
       expect(task_id.split("-").first.to_i).to be > future_timestamps.max
@@ -262,7 +263,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
       storage.flock(File::LOCK_UN)
       before_init = Time.now.to_i
 
-      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
       task_id = backend.add_task(task)
 
       expect(task_id.split("-").first.to_i).to be >= before_init + 1
@@ -353,7 +354,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
     context "when the storage holds tasks at boot" do
       it "yields them at once" do
         source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
-        new_worker_backend = described_class.new(path: storage_path, prefix:, fsync_frequency:)
+        new_worker_backend = described_class.new(path: storage_path, prefix:, fsync_frequency:, adopt_orphaned_tasks:)
 
         expect { |block| new_worker_backend.start(&block) }.to yield_with_args([["1733650000-123-1", "task-1", nil]])
       end
@@ -373,6 +374,27 @@ RSpec.describe Rage::Deferred::Backends::Disk do
 
       it "starts no scan timer" do
         expect(scan_timers).to be_empty
+      end
+    end
+
+    context "when adoption is off" do
+      let(:adopt_orphaned_tasks) { false }
+
+      it "starts no scan timer" do
+        aggregate_failures do
+          expect(scan_timers).to be_empty
+          expect(Rage::Internal).not_to have_received(:pick_a_worker)
+        end
+      end
+
+      it "yields the tasks of every orphan WAL at boot" do
+        storage_path.join("#{prefix}0-orphan-1").binwrite(wal_record("1733650000-123-1", "task-1"))
+        storage_path.join("#{prefix}0-orphan-2").binwrite(wal_record("1733650000-123-2", "task-2"))
+        new_worker_backend = described_class.new(path: storage_path, prefix:, fsync_frequency:, adopt_orphaned_tasks:)
+
+        expect { |block| new_worker_backend.start(&block) }.to yield_with_args(
+          contain_exactly(["1733650000-123-1", "task-1", nil], ["1733650000-123-2", "task-2", nil])
+        )
       end
     end
 
@@ -812,7 +834,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
         add_dead_task("1-1-1")
         bytes = dead_tasks_path.binread
 
-        described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+        described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
 
         expect(dead_tasks_path.binread).to eq(bytes)
       end
@@ -1874,7 +1896,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
     end
 
     it "shares one store across two backend instances" do
-      other = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      other = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
 
       add_dead_task("1-1-1")
       other.add_dead_task("2-2-2", context, exception, task_class: "SendWelcomeEmail", attempts: 3)

@@ -21,9 +21,9 @@ require "zlib"
 #
 # @private
 class Rage::Deferred::Backends::Disk
-  def initialize(path:, prefix:, fsync_frequency:)
+  def initialize(path:, prefix:, fsync_frequency:, adopt_orphaned_tasks:)
     @tasks_storage = TasksStorage.new(path:, prefix:, fsync_frequency:)
-    @orphan_scanner = OrphanScanner.new(@tasks_storage, path:, prefix:)
+    @orphan_scanner = OrphanScanner.new(@tasks_storage, path:, prefix:) if adopt_orphaned_tasks
     @dead_tasks_storage = DeadTasksStorage.new(path:, prefix:)
   end
 
@@ -47,14 +47,14 @@ class Rage::Deferred::Backends::Disk
     @tasks_storage.sync!
   end
 
-  # Yield the tasks left in the storage, then keep looking for the tasks that processes without
-  # a running server leave behind. Those tasks are yielded later, from a scheduled fiber.
+  # Yield the tasks left in the storage. If adoption is on, then keep looking for the tasks that processes
+  # without a running server leave behind. Those tasks are yielded later, from a scheduled fiber.
   # @yieldparam tasks [Array<(String, Array, Integer, nil)>] task ID, context, publish_at
   # @return [void]
   def start(&block)
     # boot recovery comes before the first scan
     block.call(pending_tasks)
-    @orphan_scanner.start(&block)
+    @orphan_scanner&.start(&block)
   end
 
   # Return a list of pending tasks in the storage.

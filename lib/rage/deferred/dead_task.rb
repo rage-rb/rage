@@ -81,7 +81,9 @@ class Rage::Deferred::DeadTask
   # The enqueue middleware runs again for the new task, so it must be safe to run twice on the same arguments.
   #
   # Outside a running server (for example, in the console or in a Rake task), the new task does not
-  # run in this process. A running server can pick it up after this process exits.
+  # run in this process. If `config.deferred.adopt_orphaned_tasks` is enabled, a running server can pick
+  # it up after this process exits. Otherwise, it waits until a server worker starts, for example after a
+  # server restart.
   #
   # @return [Boolean] true when the task was enqueued again; false when the dead task no longer exists
   # @raise [Rage::Deferred::DeadTaskRetryError] when the task class does not exist or is not a deferred
@@ -102,7 +104,7 @@ class Rage::Deferred::DeadTask
     task_class.enqueue(*args, **kwargs)
 
     @__backend.flush_tasks if @__backend.respond_to?(:flush_tasks)
-    warn "Dead task #{@id} was retried; a running server can pick up the task after this process exits." unless Iodine.running?
+    warn_task_not_running unless Iodine.running?
 
     begin
       @__backend.remove_dead_tasks(@id)
@@ -140,6 +142,15 @@ class Rage::Deferred::DeadTask
   end
 
   private
+
+  # @private
+  def warn_task_not_running
+    if Rage.config.deferred.adopt_orphaned_tasks
+      warn "Dead task #{@id} was retried; a running server can pick up the task after this process exits."
+    else
+      warn "Dead task #{@id} was retried; server restart is required."
+    end
+  end
 
   # @private
   def resolve_task_class

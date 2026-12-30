@@ -4,7 +4,7 @@ RSpec.shared_context "with a Disk dead-task store" do
   let(:storage_path) { Pathname.new(Dir.mktmpdir) }
   let(:prefix) { "test_prefix" }
   let(:dead_tasks_path) { storage_path.join("#{prefix}dead_tasks-0") }
-  let(:backend) { Rage::Deferred::Backends::Disk.new(path: storage_path, prefix:, fsync_frequency: 100) }
+  let(:backend) { Rage::Deferred::Backends::Disk.new(path: storage_path, prefix:, fsync_frequency: 100, adopt_orphaned_tasks: false) }
   let(:dead_tasks) { Rage::Deferred::DeadTasks.new(backend) }
 
   after do
@@ -60,7 +60,7 @@ RSpec.describe Rage::Deferred::DeadTasks do
       it "splits the count in lock order" do
         %w[1-1-1 2-2-2 3-3-3 4-4-4].each { |id| add_dead_task(id) }
         other_dead_tasks = described_class.new(
-          Rage::Deferred::Backends::Disk.new(path: storage_path, prefix:, fsync_frequency: 100)
+          Rage::Deferred::Backends::Disk.new(path: storage_path, prefix:, fsync_frequency: 100, adopt_orphaned_tasks: false)
         )
         first_inside_lock = Queue.new
         release_first = Queue.new
@@ -292,7 +292,7 @@ RSpec.describe Rage::Deferred::DeadTask do
           add_retryable_dead_task("1-1-1")
           entry = dead_tasks.first
           other_dead_tasks = Rage::Deferred::DeadTasks.new(
-            Rage::Deferred::Backends::Disk.new(path: storage_path, prefix:, fsync_frequency: 100)
+            Rage::Deferred::Backends::Disk.new(path: storage_path, prefix:, fsync_frequency: 100, adopt_orphaned_tasks: false)
           )
           stub_const("Rage::Deferred::Backends::Disk::DeadTasksStorage::LOCK_MAX_ATTEMPTS", 1)
           deleted_inside = nil

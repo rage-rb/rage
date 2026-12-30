@@ -1064,6 +1064,107 @@ RSpec.describe Rage::Configuration do
   end
 
   describe "#deferred" do
+    describe "#adopt_orphaned_tasks" do
+      subject { described_class.new.deferred.adopt_orphaned_tasks }
+
+      context "when the app does not set it in development" do
+        before { allow(Rage).to receive(:env).and_return(double(development?: true)) }
+
+        it "returns true" do
+          expect(subject).to be(true)
+        end
+      end
+
+      context "when the app does not set it outside development" do
+        before { allow(Rage).to receive(:env).and_return(double(development?: false)) }
+
+        it "returns false" do
+          expect(subject).to be(false)
+        end
+      end
+    end
+
+    describe "#adopt_orphaned_tasks=" do
+      # Run in a new process, because this one has already loaded `Rage::Deferred`.
+      def deferred_loaded?(env, config)
+        script = "require 'rage/all'; Rage.configure { #{config} }; print Rage.autoload?(:Deferred).nil?"
+        output = IO.popen({ "RAGE_ENV" => env }, [RbConfig.ruby, "-e", script], &:read)
+        raise "the new process failed" unless $?.success?
+
+        output == "true"
+      end
+
+      context "when adoption is turned on in development" do
+        it "loads `Rage::Deferred`" do
+          expect(deferred_loaded?("development", "config.deferred.adopt_orphaned_tasks = true")).to be(true)
+        end
+      end
+
+      context "when adoption is turned on in production" do
+        it "loads `Rage::Deferred`" do
+          expect(deferred_loaded?("production", "config.deferred.adopt_orphaned_tasks = true")).to be(true)
+        end
+      end
+
+      context "when adoption is turned off" do
+        it "does not load `Rage::Deferred`" do
+          expect(deferred_loaded?("development", "config.deferred.adopt_orphaned_tasks = false")).to be(false)
+        end
+      end
+
+      context "when the app does not set the key in development" do
+        it "does not load `Rage::Deferred`" do
+          expect(deferred_loaded?("development", "")).to be(false)
+        end
+      end
+    end
+
+    describe "#backend" do
+      subject { described_class.new.deferred }
+
+      context "when adoption is turned on with the `nil` backend" do
+        it "creates the backend" do
+          subject.adopt_orphaned_tasks = true
+          subject.backend = nil
+
+          expect(subject.backend).to be_a(Rage::Deferred::Backends::Nil)
+        end
+      end
+
+      context "when adoption is turned off in development" do
+        before { allow(Rage).to receive(:env).and_return(double(development?: true)) }
+
+        it "creates the backend with adoption off" do
+          subject.adopt_orphaned_tasks = false
+
+          expect(Rage::Deferred::Backends::Disk).to receive(:new).with(hash_including(adopt_orphaned_tasks: false)).once
+          subject.backend
+        end
+      end
+
+      context "when adoption is turned on outside development" do
+        before { allow(Rage).to receive(:env).and_return(double(development?: false)) }
+
+        it "keeps the value set before `backend=`" do
+          subject.adopt_orphaned_tasks = true
+          subject.backend = :disk, { path: "my_storage" }
+
+          expect(Rage::Deferred::Backends::Disk).to receive(:new).
+            with(hash_including(path: Pathname.new("my_storage"), adopt_orphaned_tasks: true)).once
+          subject.backend
+        end
+
+        it "uses the value set after `backend=`" do
+          subject.backend = :disk, { path: "my_storage" }
+          subject.adopt_orphaned_tasks = true
+
+          expect(Rage::Deferred::Backends::Disk).to receive(:new).
+            with(hash_including(path: Pathname.new("my_storage"), adopt_orphaned_tasks: true)).once
+          subject.backend
+        end
+      end
+    end
+
     context "#enqueue_middleware" do
       subject { described_class.new.deferred.enqueue_middleware }
 
