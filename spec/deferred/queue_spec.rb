@@ -157,6 +157,13 @@ RSpec.describe Rage::Deferred::Queue do
       end
     end
 
+    context "with a delay that has passed" do
+      it "schedules immediately" do
+        expect(Iodine).to receive(:run_after).with(nil)
+        subject.schedule("task-id", task_context, publish_in: -5)
+      end
+    end
+
     context "without a delay" do
       it "schedules immediately" do
         expect(Iodine).to receive(:run_after).with(nil)

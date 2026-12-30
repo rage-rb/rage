@@ -4,11 +4,31 @@ RSpec.describe Rage::Deferred::Backends::Disk do
   let(:storage_path) { Pathname.new(Dir.mktmpdir) }
   let(:prefix) { "test_prefix" }
   let(:fsync_frequency) { 100 }
-  let(:backend) { described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency) }
+  let(:adopt_orphaned_tasks) { true }
+  let(:backend) { described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:) }
   let(:tasks_storage) { backend.instance_variable_get(:@tasks_storage) }
 
   after do
     FileUtils.remove_entry(storage_path)
+  end
+
+  def wal_record(task_id, task, publish_at: nil)
+    wal_record_from_marshal_data(task_id, Marshal.dump(task), publish_at:)
+  end
+
+  def wal_record_from_marshal_data(task_id, marshal_data, publish_at: nil)
+    entry = "add:#{task_id}:#{publish_at || 0}:#{marshal_data.dump}"
+    "#{Zlib.crc32(entry).to_s(16).rjust(8, "0")}:#{entry}\n"
+  end
+
+  def wal_remove_record(task_id)
+    entry = "rem:#{task_id}"
+    "#{Zlib.crc32(entry).to_s(16).rjust(8, "0")}:#{entry}\n"
+  end
+
+  # a write that stopped halfway: the record without its last bytes and its newline
+  def unfinished_record(task_id, task)
+    wal_record(task_id, task).chomp.byteslice(0...-4)
   end
 
   describe "#initialize" do
@@ -16,7 +36,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
       nested_path = storage_path.join("a/b")
       expect(nested_path).not_to exist
 
-      described_class.new(path: nested_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      described_class.new(path: nested_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
 
       expect(nested_path).to exist
     end
@@ -121,6 +141,17 @@ RSpec.describe Rage::Deferred::Backends::Disk do
       tasks_storage.instance_variable_get(:@storage).write("corrupted_entry\n")
       expect { backend.pending_tasks }.not_to raise_error
     end
+
+    context "when a task fails to load with a TypeError" do
+      it "returns the other tasks" do
+        stub_const("StoredStruct", Struct.new(:a))
+        backend.add_task(StoredStruct.new(1))
+        # the struct got another member after the task was stored
+        stub_const("StoredStruct", Struct.new(:a, :b))
+
+        expect(backend.pending_tasks.map { |_, pending_task| pending_task }).to eq([task])
+      end
+    end
   end
 
   describe "#rotate_storage" do
@@ -169,7 +200,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
 
       storage.flock(File::LOCK_UN)
 
-      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
       task_id = backend.add_task(task)
 
       expect(task_id.split("-").first.to_i).to be > future_timestamps.max
@@ -190,7 +221,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
         recovered_storage.flock(File::LOCK_UN)
       end
 
-      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
       task_id = backend.add_task(task)
 
       expect(task_id.split("-").first.to_i).to be > future_timestamps.max
@@ -232,10 +263,532 @@ RSpec.describe Rage::Deferred::Backends::Disk do
       storage.flock(File::LOCK_UN)
       before_init = Time.now.to_i
 
-      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      backend = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
       task_id = backend.add_task(task)
 
       expect(task_id.split("-").first.to_i).to be >= before_init + 1
+    end
+
+    context "when the taken-over WAL ends with an unfinished record" do
+      it "cuts it before the first append" do
+        complete_records = wal_record("1733650000-123-1", "task-1") + wal_record("1733650000-123-2", "task-2")
+        wal_path = storage_path.join("#{prefix}0-a")
+        wal_path.binwrite(complete_records + unfinished_record("1733650000-123-3", "task-3"))
+
+        new_task_id = backend.add_task("task-4")
+        pending_task_ids = backend.pending_tasks.map(&:first)
+
+        aggregate_failures do
+          expect(pending_task_ids).to contain_exactly("1733650000-123-1", "1733650000-123-2", new_task_id)
+          expect(wal_path.binread).to eq(complete_records + wal_record(new_task_id, "task-4"))
+        end
+      end
+    end
+
+    context "when a recovered WAL ends with an unfinished record" do
+      it "copies only its complete records" do
+        main_records = wal_record("1733650000-123-1", "task-1")
+        complete_records = wal_record("1733650000-123-2", "task-2")
+        next_wal_records = wal_record("1733650000-123-4", "task-4")
+        # `glob` sorts by name, so `a` is the main WAL, and `b` is copied before `c`
+        main_wal_path = storage_path.join("#{prefix}0-a")
+        main_wal_path.binwrite(main_records)
+        storage_path.join("#{prefix}0-b").binwrite(complete_records + unfinished_record("1733650000-123-3", "task-3"))
+        storage_path.join("#{prefix}0-c").binwrite(next_wal_records)
+
+        pending_task_ids = backend.pending_tasks.map(&:first)
+
+        aggregate_failures do
+          expect(pending_task_ids).to contain_exactly("1733650000-123-1", "1733650000-123-2", "1733650000-123-4")
+          expect(main_wal_path.binread).to eq(main_records + complete_records + next_wal_records)
+        end
+      end
+    end
+
+    context "when another process holds a WAL that ends with an unfinished record" do
+      it "leaves that WAL unchanged" do
+        wal_contents = wal_record("1733650000-123-1", "task-1") + unfinished_record("1733650000-123-2", "task-2")
+        wal_path = storage_path.join("#{prefix}0-a")
+        wal_path.binwrite(wal_contents)
+        # a second open file description conflicts with this lock, as another process does
+        owner = wal_path.open("a+b").tap { |f| f.flock(File::LOCK_EX) }
+
+        backend
+
+        expect(wal_path.binread).to eq(wal_contents)
+      ensure
+        owner&.close
+      end
+    end
+  end
+
+  describe "#start" do
+    let(:source_path) { storage_path.join("#{prefix}0-orphan") }
+    let(:adopted) { [] }
+    let(:chosen_worker) { true }
+    # the blocks of the 30-second timers that the backend started
+    let(:scan_timers) { [] }
+
+    before do
+      allow(Fiber).to receive(:schedule) { |&block| block.call }
+      allow(Fiber).to receive(:pause)
+      allow(Iodine).to receive(:stopping?).and_return(false)
+      allow(Iodine).to receive(:run_every).and_call_original
+      allow(Iodine).to receive(:run_every).with(30_000) { |_interval, &scan| scan_timers << scan }
+      allow(Rage::Internal).to receive(:pick_a_worker) { |**, &block| block.call if chosen_worker }
+
+      # the main WAL exists before the orphan WAL appears, as in a running worker
+      backend.start { |tasks| adopted << tasks }
+      adopted.clear # drop the batch of boot recovery, which is empty here
+    end
+
+    # the timer fires
+    def adopt
+      scan_timers.each(&:call)
+    end
+
+    def wal_count
+      storage_path.glob("#{prefix}0-*").size
+    end
+
+    context "when the storage holds tasks at boot" do
+      it "yields them at once" do
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        new_worker_backend = described_class.new(path: storage_path, prefix:, fsync_frequency:, adopt_orphaned_tasks:)
+
+        expect { |block| new_worker_backend.start(&block) }.to yield_with_args([["1733650000-123-1", "task-1", nil]])
+      end
+    end
+
+    context "in the worker chosen to scan" do
+      it "starts one 30-second scan timer" do
+        aggregate_failures do
+          expect(Rage::Internal).to have_received(:pick_a_worker).with(purpose: "deferred-adoption").once
+          expect(scan_timers.size).to eq(1)
+        end
+      end
+    end
+
+    context "in a worker not chosen to scan" do
+      let(:chosen_worker) { false }
+
+      it "starts no scan timer" do
+        expect(scan_timers).to be_empty
+      end
+    end
+
+    context "when adoption is off" do
+      let(:adopt_orphaned_tasks) { false }
+
+      it "starts no scan timer" do
+        aggregate_failures do
+          expect(scan_timers).to be_empty
+          expect(Rage::Internal).not_to have_received(:pick_a_worker)
+        end
+      end
+
+      it "yields the tasks of every orphan WAL at boot" do
+        storage_path.join("#{prefix}0-orphan-1").binwrite(wal_record("1733650000-123-1", "task-1"))
+        storage_path.join("#{prefix}0-orphan-2").binwrite(wal_record("1733650000-123-2", "task-2"))
+        new_worker_backend = described_class.new(path: storage_path, prefix:, fsync_frequency:, adopt_orphaned_tasks:)
+
+        expect { |block| new_worker_backend.start(&block) }.to yield_with_args(
+          contain_exactly(["1733650000-123-1", "task-1", nil], ["1733650000-123-2", "task-2", nil])
+        )
+      end
+    end
+
+    context "when an orphan WAL exists" do
+      let(:publish_at) { Time.now.to_i + 60 }
+
+      before do
+        source_path.binwrite(
+          wal_record("1733650000-123-1", "task-1") +
+          wal_record("1733650000-123-2", "task-2", publish_at:) +
+          wal_remove_record("1733650000-123-1") +
+          wal_record("1733650000-123-3", "task-3")
+        )
+
+        adopt
+      end
+
+      it "yields each live task once" do
+        expect(adopted).to match([
+          contain_exactly(["1733650000-123-2", "task-2", publish_at], ["1733650000-123-3", "task-3", nil])
+        ])
+      end
+
+      it "copies the live tasks into the main WAL" do
+        expect(backend.pending_tasks).to contain_exactly(
+          ["1733650000-123-2", "task-2", publish_at],
+          ["1733650000-123-3", "task-3", nil]
+        )
+      end
+
+      it "deletes the orphan WAL" do
+        expect(source_path).not_to exist
+      end
+    end
+
+    context "when another process holds an orphan WAL" do
+      let(:held_path) { storage_path.join("#{prefix}0-held") }
+      let(:held_contents) { wal_record("1733650000-456-1", "held-task") }
+
+      it "adopts only the WALs it can lock" do
+        held_path.binwrite(held_contents)
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        # a second open file description conflicts with this lock, as another process does
+        owner = held_path.open("r+b").tap { |f| f.flock(File::LOCK_EX) }
+
+        adopt
+
+        aggregate_failures do
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+          expect(held_path.binread).to eq(held_contents)
+        end
+      ensure
+        owner&.close
+      end
+    end
+
+    context "when syncing the copy raises" do
+      # more than one batch of 100 records, so the adoption pauses after it has written a batch
+      let(:source_records) { (1..101).map { |i| wal_record("1733650000-123-#{i}", "task-#{i}") }.join }
+      let(:other_fiber_task_ids) { [] }
+
+      before do
+        source_path.binwrite(source_records)
+        # other fibers run while the adoption pauses, and they enqueue tasks
+        allow(Fiber).to receive(:pause) { other_fiber_task_ids << backend.add_task("other-fiber-task") }
+      end
+
+      def adopt_with_failing_fsync
+        allow_any_instance_of(File).to receive(:fsync).and_raise(Errno::ENOSPC)
+        adopt
+        allow_any_instance_of(File).to receive(:fsync).and_call_original
+      end
+
+      it "holds the source for a retry without yielding its tasks" do
+        adopt_with_failing_fsync
+        other_process = source_path.open("r+b")
+
+        aggregate_failures do
+          expect(adopted).to be_empty
+          expect(other_process.flock(File::LOCK_EX | File::LOCK_NB)).to be(false)
+        end
+      ensure
+        other_process&.close
+      end
+
+      it "keeps the records that other fibers wrote" do
+        adopt_with_failing_fsync
+
+        aggregate_failures do
+          expect(other_fiber_task_ids).not_to be_empty
+          expect(backend.pending_tasks.map(&:first)).to include(*other_fiber_task_ids)
+        end
+      end
+
+      it "does not count the source's tasks" do
+        # a task that takes the WAL over the size limit
+        big_task_id = backend.add_task("x" * described_class::TasksStorage::DEFAULT_STORAGE_SIZE_LIMIT)
+        adopt_with_failing_fsync
+        expect(other_fiber_task_ids).not_to be_empty
+
+        # the WAL rotates when no immediate task is left
+        expect {
+          [big_task_id, *other_fiber_task_ids].each { |task_id| backend.remove_task(task_id) }
+        }.to change { wal_count }.by(1)
+      end
+    end
+
+    context "when the adopted tasks take the WAL over the size limit" do
+      it "rotates only after the last immediate task is removed" do
+        own_task_id = backend.add_task("own-task")
+        source_path.binwrite(
+          wal_record("1733650000-123-1", "x" * described_class::TasksStorage::DEFAULT_STORAGE_SIZE_LIMIT) +
+          wal_record("1733650000-123-2", "task-2")
+        )
+        adopt
+
+        [own_task_id, "1733650000-123-1"].each { |task_id| backend.remove_task(task_id) }
+        expect(wal_count).to eq(1)
+
+        backend.remove_task("1733650000-123-2")
+        expect(wal_count).to eq(2)
+      end
+    end
+
+    context "when a task fails to load" do
+      let(:loadable_record) { wal_record("1733650000-123-1", "task-1") }
+      # Marshal data of an object of the class RemovedTask, which does not exist (ArgumentError)
+      let(:removed_class_record) { wal_record_from_marshal_data("1733650000-123-2", "\x04\bo:\x10RemovedTask\x00".b) }
+
+      it "logs the task" do
+        source_path.binwrite(loadable_record + removed_class_record)
+
+        expect { adopt }.to output(/1733650000-123-2/).to_stdout
+      end
+
+      it "adopts the other tasks" do
+        source_path.binwrite(loadable_record + removed_class_record)
+
+        adopt
+
+        aggregate_failures do
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+          expect(source_path).not_to exist
+        end
+      end
+
+      context "with a TypeError" do
+        it "adopts the other tasks" do
+          stub_const("AdoptedStruct", Struct.new(:a))
+          marshal_data = Marshal.dump(AdoptedStruct.new(1))
+          # the struct got another member after the task was stored
+          stub_const("AdoptedStruct", Struct.new(:a, :b))
+          source_path.binwrite(loadable_record + wal_record_from_marshal_data("1733650000-123-2", marshal_data))
+
+          adopt
+
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+        end
+      end
+
+      context "with a NameError" do
+        it "adopts the other tasks" do
+          stub_const("AdoptedTaskWithLoad", Class.new {
+            def _dump(_level) = ""
+
+            def self._load(_data) = MissingDependency.new
+          })
+          marshal_data = Marshal.dump(AdoptedTaskWithLoad.new)
+          source_path.binwrite(loadable_record + wal_record_from_marshal_data("1733650000-123-2", marshal_data))
+
+          adopt
+
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+        end
+      end
+    end
+
+    context "when a failed source fails again" do
+      let(:clock) { [1_000.0] }
+      let(:attempt_times) { [] }
+
+      before do
+        allow(Process).to receive(:clock_gettime).and_call_original
+        allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { clock[0] }
+        allow(Fiber).to receive(:schedule) do |&block|
+          attempt_times << clock[0] - 1_000
+          block.call
+        end
+      end
+
+      def scan_at(seconds)
+        clock[0] = 1_000.0 + seconds
+        adopt
+      end
+
+      it "waits twice as long before each retry, up to 5 minutes" do
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        allow_any_instance_of(File).to receive(:fsync).and_raise(Errno::ENOSPC)
+
+        [0, 59, 60, 179, 180, 419, 420, 719, 720, 1019, 1020].each { |seconds| scan_at(seconds) }
+
+        expect(attempt_times).to eq([0, 60, 180, 420, 720, 1020])
+      end
+
+      it "forgets a path whose open failed once the file is gone" do
+        # opening a directory for writing raises EISDIR
+        source_path.mkdir
+        opened_paths = []
+        allow(File).to receive(:open).and_wrap_original do |original, path, *args, **kwargs, &block|
+          opened_paths << path.to_s
+          original.call(path, *args, **kwargs, &block)
+        end
+
+        scan_at(0)
+        scan_at(30)
+        source_path.rmdir
+        [60, 90, 180].each { |seconds| scan_at(seconds) }
+
+        expect(opened_paths.count(source_path.to_s)).to eq(2)
+      end
+    end
+
+    context "when the orphan WAL ends with an unfinished record" do
+      it "keeps the records written after the adoption replayable" do
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1") + unfinished_record("1733650000-123-2", "task-2"))
+
+        expect { adopt }.not_to output(/corrupted/).to_stdout
+        new_task_id = backend.add_task("task-3")
+
+        aggregate_failures do
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+          expect(backend.pending_tasks.map(&:first)).to contain_exactly("1733650000-123-1", new_task_id)
+        end
+      end
+    end
+
+    context "when no orphan WAL exists" do
+      it "starts no fiber" do
+        held_path = storage_path.join("#{prefix}0-held")
+        held_path.binwrite(wal_record("1733650000-456-1", "held-task"))
+        # a second open file description conflicts with this lock, as another worker does
+        owner = held_path.open("r+b").tap { |f| f.flock(File::LOCK_EX) }
+
+        adopt
+
+        expect(Fiber).not_to have_received(:schedule)
+      ensure
+        owner&.close
+      end
+    end
+
+    context "when Iodine is stopping before a scan" do
+      it "starts no adoption" do
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        allow(Iodine).to receive(:stopping?).and_return(true)
+
+        adopt
+
+        expect(Fiber).not_to have_received(:schedule)
+      end
+    end
+
+    context "when Iodine starts stopping during an adoption" do
+      it "adopts no further WAL" do
+        # `glob` sorts by name, so `a` is adopted before `b`
+        first_path = storage_path.join("#{prefix}0-a")
+        second_path = storage_path.join("#{prefix}0-b")
+        first_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        second_path.binwrite(wal_record("1733650000-123-2", "task-2"))
+        # the timer checks once, then the adoption checks before each WAL
+        allow(Iodine).to receive(:stopping?).and_return(false, false, true)
+
+        adopt
+
+        aggregate_failures do
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+          expect(second_path.binread).to eq(wal_record("1733650000-123-2", "task-2"))
+        end
+      end
+    end
+
+    context "when the orphan WAL holds more records than one batch" do
+      before(:all) do
+        Fiber.set_scheduler(Rage::FiberScheduler.new)
+      end
+
+      after(:all) do
+        Fiber.set_scheduler(nil)
+      end
+
+      it "lets other fibers run before the adoption ends" do
+        allow(Fiber).to receive(:schedule).and_call_original
+        allow(Fiber).to receive(:pause).and_call_original
+        source_path.binwrite((1..150).map { |i| wal_record("1733650000-123-#{i}", "task-#{i}") }.join)
+
+        within_reactor do
+          # the scan runs on the root fiber, as in the timer callback
+          Iodine.defer { adopt }
+          Iodine.defer { Fiber.schedule { adopted << :other_fiber } }
+
+          50.times do
+            break if adopted.any?(Array)
+            sleep 0.1
+          end
+
+          -> { expect(adopted).to match([:other_fiber, an_instance_of(Array)]) }
+        rescue => e
+          -> { raise e }
+        end
+      end
+    end
+
+    context "when a task removal comes during an adoption" do
+      it "holds the rotation back until a later removal" do
+        # an immediate task that takes the WAL over the size limit
+        big_task_id = backend.add_task("x" * described_class::TasksStorage::DEFAULT_STORAGE_SIZE_LIMIT)
+        adopted_task_ids = (1..101).map { |i| "1733650000-123-#{i}" }
+        source_path.binwrite(adopted_task_ids.map { |task_id| wal_record(task_id, "task") }.join)
+        removed = false
+        # the big task finishes while the adoption pauses
+        allow(Fiber).to receive(:pause) do
+          backend.remove_task(big_task_id) unless removed
+          removed = true
+        end
+
+        adopt
+        expect(wal_count).to eq(1)
+
+        adopted_task_ids.each { |task_id| backend.remove_task(task_id) }
+        expect(wal_count).to eq(2)
+      end
+    end
+
+    context "when a scan starts while an adoption runs" do
+      it "takes no WAL" do
+        new_wal_path = storage_path.join("#{prefix}0-new")
+        new_wal_contents = wal_record("1733650000-456-1", "new-task")
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        scanned = false
+        # the adoption pauses, a new orphan WAL appears, and the timer starts the next scan
+        allow(Fiber).to receive(:pause) do
+          next if scanned
+          scanned = true
+          new_wal_path.binwrite(new_wal_contents)
+          adopt
+        end
+
+        adopt
+
+        aggregate_failures do
+          expect(adopted).to eq([[["1733650000-123-1", "task-1", nil]]])
+          expect(new_wal_path).to exist
+          expect(Fiber).to have_received(:schedule).once
+        end
+      end
+    end
+
+    context "when a listed WAL is gone before the open" do
+      it "skips it without an error" do
+        gone_path = storage_path.join("#{prefix}0-gone")
+        allow(storage_path).to receive(:glob).and_wrap_original { |original, *args| original.call(*args) + [gone_path] }
+
+        aggregate_failures do
+          expect { adopt }.not_to output.to_stdout
+          expect(gone_path).not_to exist
+          expect(Fiber).not_to have_received(:schedule)
+        end
+      end
+    end
+
+    context "when another process deletes a WAL between the open and the lock" do
+      it "skips the WAL" do
+        source_path.binwrite(wal_record("1733650000-123-1", "task-1"))
+        # a second open file description conflicts with this lock, as another server's adopter does
+        owner = source_path.open("r+b").tap { |f| f.flock(File::LOCK_EX) }
+        allow(File).to receive(:open).and_wrap_original do |original, path, *args, **kwargs, &block|
+          file = original.call(path, *args, **kwargs, &block)
+          if path.to_s == source_path.to_s
+            # the other adopter ends: it deletes the WAL, then closes it, which frees the lock
+            source_path.unlink
+            owner.close
+          end
+          file
+        end
+
+        adopt
+
+        aggregate_failures do
+          expect(owner).to be_closed
+          expect(Fiber).not_to have_received(:schedule)
+        end
+      ensure
+        owner&.close
+      end
     end
   end
 
@@ -281,7 +834,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
         add_dead_task("1-1-1")
         bytes = dead_tasks_path.binread
 
-        described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+        described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
 
         expect(dead_tasks_path.binread).to eq(bytes)
       end
@@ -1343,7 +1896,7 @@ RSpec.describe Rage::Deferred::Backends::Disk do
     end
 
     it "shares one store across two backend instances" do
-      other = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency)
+      other = described_class.new(path: storage_path, prefix: prefix, fsync_frequency: fsync_frequency, adopt_orphaned_tasks:)
 
       add_dead_task("1-1-1")
       other.add_dead_task("2-2-2", context, exception, task_class: "SendWelcomeEmail", attempts: 3)

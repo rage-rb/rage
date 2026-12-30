@@ -851,6 +851,7 @@ class Rage::Configuration
     def initialize
       @configured = false
       @schedule_blocks = []
+      @adopt_orphaned_tasks = Rage.env.development?
     end
 
     # Schedule a periodic task to run at a fixed interval.
@@ -892,6 +893,25 @@ class Rage::Configuration
       end
     end
 
+    # Specify whether a running server adopts orphaned tasks: tasks enqueued by a process that has exited, such as a console, a Rake task, or a script.
+    # When enabled, a server worker regularly looks for such tasks and runs them, with no restart. When disabled, they wait until a server worker starts, for example after a server restart.
+    # Defaults to `true` in development and `false` in all other environments. With the default, a development server may start looking only after the app first uses `Rage::Deferred`; set the key to `true` to start with the server.
+    # Set it in an environment file or an initializer. Has no effect when `backend` is `nil`.
+    # @return [Boolean]
+    # @example Adopt orphaned tasks in production
+    #   # config/environments/production.rb
+    #   Rage.configure do
+    #     config.deferred.adopt_orphaned_tasks = true
+    #   end
+    attr_reader :adopt_orphaned_tasks
+
+    def adopt_orphaned_tasks=(value)
+      @adopt_orphaned_tasks = value
+
+      # load the module, so that the scan starts with the server even if no app code has used it yet
+      Rage::Deferred if value
+    end
+
     # Returns the backend instance used by `Rage::Deferred`.
     def backend
       unless @backend_class
@@ -899,7 +919,7 @@ class Rage::Configuration
         @backend_options = parse_disk_backend_options({})
       end
 
-      @backend_class.new(**@backend_options)
+      @backend_class.new(**@backend_options, adopt_orphaned_tasks: @adopt_orphaned_tasks)
     end
 
     # Specify the backend used to persist deferred tasks. Supported values are `:disk`, which uses disk storage, or `nil`, which disables persistence of deferred tasks.

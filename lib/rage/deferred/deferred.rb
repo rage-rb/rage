@@ -81,9 +81,14 @@ module Rage::Deferred
 
   # @private
   def self.__load_tasks
+    __backend.start { |tasks| __schedule_stored_tasks(tasks) }
+  end
+
+  # @private
+  def self.__schedule_stored_tasks(tasks)
     current_time = Time.now.to_i
 
-    __backend.pending_tasks.each do |task_id, task_wrapper, publish_at|
+    tasks.each do |task_id, task_wrapper, publish_at|
       publish_in = publish_at - current_time if publish_at
       __queue.schedule(task_id, task_wrapper, publish_in:)
     rescue => e
