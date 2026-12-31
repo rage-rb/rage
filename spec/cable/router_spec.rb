@@ -244,7 +244,7 @@ RSpec.describe Rage::Cable::Router do
       let(:channel_class) do
         Class.new(Rage::Cable::Channel) do
           def self.name
-            "ChatChannel"
+            "CustomNamespace::ChatChannel"
           end
         end
       end
@@ -406,6 +406,210 @@ RSpec.describe Rage::Cable::Router do
 
         # Reset should not raise for anonymous namespace
         expect { router.reset }.not_to raise_error
+      end
+
+      it "updates the namespace registry when a namespace module is reloaded" do
+        namespace_registry = Rage::Cable::NamespaceRegistry.new
+        old_namespace = Module.new
+        stub_const("ReloadableCable", old_namespace)
+        namespace_registry.register(Object, protocol)
+        namespace_registry.register(ReloadableCable, protocol)
+
+        router = described_class.new(protocol, ReloadableCable, namespace_registry)
+
+        new_namespace = Module.new
+        stub_const("ReloadableCable", new_namespace)
+        stub_const("ReloadableCable::StatusChannel", Class.new(Rage::Cable::Channel))
+
+        router.reset
+
+        env["rage.cable"] = {}
+        env["rage.identified_by"] = {}
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(router.process_subscription(connection, env, :id1, "StatusChannel", {})).to eq(:subscribed)
+        expect(root_router.process_subscription(connection, env, :id2, "ReloadableCable::StatusChannel", {})).to eq(:invalid)
+        expect(namespace_registry.isolated_namespace?(old_namespace, Object)).to be(false)
+        expect(namespace_registry.isolated_namespace?(new_namespace, Object)).to be(true)
+        expect(namespace_registry.isolated_namespace?(Object, new_namespace)).to be(false)
+      end
+
+      it "ignores unregistered namespaces on reset when replaced" do
+        namespace_registry = Rage::Cable::NamespaceRegistry.new
+        stub_const("UnregisteredCable", Module.new)
+        router = described_class.new(protocol, UnregisteredCable, namespace_registry)
+
+        stub_const("SharedChannel", Class.new(Rage::Cable::Channel))
+        stub_const("UnregisteredCable", Module.new)
+        stub_const("UnregisteredCable::AliasedChannel", SharedChannel)
+        expect { router.reset }.not_to raise_error
+
+        env["rage.cable"] = {}
+        env["rage.identified_by"] = {}
+        expect(router.process_subscription(connection, env, :id, "AliasedChannel", {})).to eq(:invalid)
+      end
+    end
+
+    describe "namespace isolation" do
+      let(:protocol) { double(supports_rpc?: true) }
+      let(:namespace_registry) { Rage::Cable::NamespaceRegistry.new }
+
+      before do
+        namespace_registry.register(Object, protocol)
+        env["rage.cable"] = {}
+        env["rage.identified_by"] = {}
+      end
+
+      it "prevents the root router from resolving channels in a registered isolated namespace" do
+        stub_const("IsolatedCable", Module.new)
+        secret_channel = Class.new(Rage::Cable::Channel)
+        stub_const("IsolatedCable::SecretChannel", secret_channel)
+
+        namespace_registry.register(IsolatedCable, protocol)
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(secret_channel).not_to receive(:__register_actions)
+        expect(root_router.process_subscription(connection, env, :id, "IsolatedCable::SecretChannel", {})).to eq(:invalid)
+      end
+
+      it "allows legitimate nested channels in the root namespace" do
+        stub_const("IsolatedCable", Module.new)
+        stub_const("IsolatedCable2", Module.new)
+        stub_const("IsolatedCable2::PublicChannel", Class.new(Rage::Cable::Channel))
+        stub_const("NestedRoot", Module.new)
+        stub_const("NestedRoot::PublicChannel", Class.new(Rage::Cable::Channel))
+
+        namespace_registry.register(IsolatedCable, protocol)
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(root_router.process_subscription(connection, env, :id1, "NestedRoot::PublicChannel", {})).to eq(:subscribed)
+        expect(root_router.process_subscription(connection, env, :id2, "IsolatedCable2::PublicChannel", {})).to eq(:subscribed)
+      end
+
+      it "rejects Object, BasicObject, non-module constants, undefined constants, and malformed paths" do
+        stub_const("NestedRoot", Module.new)
+        stub_const("NestedRoot::PublicChannel", Class.new(Rage::Cable::Channel))
+        stub_const("NonModuleConst", "not_a_module")
+        nameless_channel = double(name: nil, ancestors: [Rage::Cable::Channel])
+        stub_const("NamelessChannel", nameless_channel)
+
+        const_missing_called = false
+        namespace_with_const_missing = Module.new do
+          define_singleton_method(:const_missing) do |_name|
+            const_missing_called = true
+            raise NameError
+          end
+        end
+        stub_const("ConstMissingNamespace", namespace_with_const_missing)
+
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        [
+          "Object::NestedRoot::PublicChannel",
+          "BasicObject::Object::NestedRoot::PublicChannel",
+          "::NestedRoot::PublicChannel",
+          "NestedRoot::::PublicChannel",
+          "NestedRoot::PublicChannel::",
+          "NonModuleConst::PublicChannel",
+          "NonModuleConst",
+          "ConstMissingNamespace::MissingChannel",
+          "NamelessChannel",
+          "Rage::Cable::Channel",
+          "",
+          nil
+        ].each do |name|
+          expect(root_router.process_subscription(connection, env, :id, name, {})).to eq(:invalid)
+        end
+
+        expect(const_missing_called).to be(false)
+      end
+
+      it "rejects channels aliased from an isolated namespace" do
+        stub_const("IsolatedCable", Module.new)
+        secret_channel = Class.new(Rage::Cable::Channel)
+        stub_const("IsolatedCable::SecretChannel", secret_channel)
+        stub_const("LeakedChannel", secret_channel)
+
+        namespace_registry.register(IsolatedCable, protocol)
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(root_router.process_subscription(connection, env, :id, "LeakedChannel", {})).to eq(:invalid)
+      end
+
+      it "rejects channels aliased from Object into isolated Cable apps" do
+        shared_channel = Class.new(Rage::Cable::Channel)
+        stub_const("SharedChannel", shared_channel)
+
+        stub_const("AppACable", Module.new)
+        stub_const("AppBCable", Module.new)
+        stub_const("AppACable::ChatChannel", shared_channel)
+        stub_const("AppBCable::ChatChannel", shared_channel)
+
+        namespace_registry.register(AppACable, protocol)
+        namespace_registry.register(AppBCable, protocol)
+
+        router_a = described_class.new(protocol, AppACable, namespace_registry)
+        router_b = described_class.new(protocol, AppBCable, namespace_registry)
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(shared_channel).not_to receive(:__register_actions)
+        expect(router_a.process_subscription(connection, env, :id1, "ChatChannel", {})).to eq(:invalid)
+        expect(router_b.process_subscription(connection, env, :id2, "ChatChannel", {})).to eq(:invalid)
+        expect(root_router.process_subscription(connection, env, :id3, "AppACable::ChatChannel", {})).to eq(:invalid)
+      end
+
+      it "allows isolated channels inheriting from a shared base channel" do
+        shared_channel = Class.new(Rage::Cable::Channel)
+        stub_const("SharedChannel", shared_channel)
+
+        stub_const("AppACable", Module.new)
+        chat_channel = Class.new(SharedChannel)
+        stub_const("AppACable::ChatChannel", chat_channel)
+
+        namespace_registry.register(AppACable, protocol)
+
+        router_a = described_class.new(protocol, AppACable, namespace_registry)
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(router_a.process_subscription(connection, env, :id1, "SharedChannel", {})).to eq(:invalid)
+        expect(router_a.process_subscription(connection, env, :id2, "ChatChannel", {})).to eq(:subscribed)
+        expect(root_router.process_subscription(connection, env, :id3, "AppACable::ChatChannel", {})).to eq(:invalid)
+      end
+
+      it "isolates nested isolated namespaces from their parent namespace" do
+        stub_const("ParentCable", Module.new)
+        stub_const("ParentCable::Child", Module.new)
+        parent_channel = Class.new(Rage::Cable::Channel)
+        stub_const("ParentCable::ParentChannel", parent_channel)
+        stub_const("ParentCable::Child::SecretChannel", Class.new(Rage::Cable::Channel))
+        stub_const("ParentCable::Child::AliasedParentChannel", parent_channel)
+
+        namespace_registry.register(ParentCable::Child, protocol)
+        namespace_registry.register(ParentCable, protocol)
+
+        parent_router = described_class.new(protocol, ParentCable, namespace_registry)
+        child_router = described_class.new(protocol, ParentCable::Child, namespace_registry)
+
+        expect(parent_router.process_subscription(connection, env, :id1, "Child::SecretChannel", {})).to eq(:invalid)
+        expect(parent_router.process_subscription(connection, env, :id2, "ParentChannel", {})).to eq(:subscribed)
+        expect(child_router.process_subscription(connection, env, :id3, "SecretChannel", {})).to eq(:subscribed)
+        expect(child_router.process_subscription(connection, env, :id4, "AliasedParentChannel", {})).to eq(:invalid)
+      end
+
+      it "isolates anonymous namespaces even after they are bound to a constant" do
+        anonymous_namespace = Module.new
+        anonymous_channel = Class.new(Rage::Cable::Channel)
+        anonymous_namespace.const_set(:RoomsChannel, anonymous_channel)
+
+        namespace_registry.register(anonymous_namespace, protocol)
+        anon_router = described_class.new(protocol, anonymous_namespace, namespace_registry)
+
+        expect(anon_router.process_subscription(connection, env, :id1, "RoomsChannel", {})).to eq(:subscribed)
+
+        stub_const("LateNamedCable", anonymous_namespace)
+        root_router = described_class.new(protocol, Object, namespace_registry)
+
+        expect(root_router.process_subscription(connection, env, :id2, "LateNamedCable::RoomsChannel", {})).to eq(:invalid)
       end
     end
   end

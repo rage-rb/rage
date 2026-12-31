@@ -15,6 +15,91 @@ RSpec.describe Rage::Cable do
         }.to raise_error(ArgumentError, "The `namespace` option must be a Module, got Integer.")
       end
     end
+
+    context "with protocol validation per namespace" do
+      before do
+        allow(Rage.config.cable).to receive(:protocol).and_return(:actioncable_v1_json)
+        allow(Rage.config.cable).to receive(:middlewares).and_return([])
+        allow(Rage::Cable::Protocols::ActioncableV1Json).to receive(:init)
+        allow(Rage::Cable::Protocols::RawWebSocketJson).to receive(:init)
+        described_class.__protocols.clear
+        described_class.__namespace_registry.reset
+      end
+
+      after do
+        described_class.__protocols.clear
+        described_class.__namespace_registry.reset
+      end
+
+      it "raises ArgumentError when Object is registered with different protocols" do
+        described_class.application
+
+        expect {
+          described_class.application(namespace: Object, protocol: :raw_websocket_json)
+        }.to raise_error(ArgumentError, "Namespace Object is already registered with a different protocol.")
+      end
+
+      it "raises ArgumentError when a custom namespace is registered with different protocols" do
+        stub_const("AdminCable", Module.new)
+        described_class.application(namespace: AdminCable, protocol: :actioncable_v1_json)
+
+        expect {
+          described_class.application(namespace: AdminCable, protocol: :raw_websocket_json)
+        }.to raise_error(ArgumentError, "Namespace AdminCable is already registered with a different protocol.")
+      end
+
+      it "raises ArgumentError when an anonymous namespace is registered with different protocols" do
+        anonymous_namespace = Module.new
+        described_class.application(namespace: anonymous_namespace, protocol: :actioncable_v1_json)
+
+        expect {
+          described_class.application(namespace: anonymous_namespace, protocol: :raw_websocket_json)
+        }.to raise_error(ArgumentError, "Namespace #{anonymous_namespace} is already registered with a different protocol.")
+      end
+
+      it "allows registering two distinct anonymous namespaces with different protocols" do
+        described_class.application(namespace: Module.new, protocol: :actioncable_v1_json)
+
+        expect {
+          described_class.application(namespace: Module.new, protocol: :raw_websocket_json)
+        }.not_to raise_error
+      end
+
+      it "allows registering the same namespace with the same protocol" do
+        stub_const("AdminCable", Module.new)
+        described_class.application(namespace: AdminCable, protocol: :actioncable_v1_json)
+
+        expect {
+          described_class.application(namespace: AdminCable, protocol: Rage::Cable::Protocols::ActioncableV1Json)
+        }.not_to raise_error
+      end
+
+      it "updates a reloaded namespace with the same name and rejects a conflicting protocol" do
+        old_namespace = Module.new
+        stub_const("AdminCable", old_namespace)
+        described_class.application(namespace: AdminCable, protocol: :actioncable_v1_json)
+
+        new_namespace = Module.new
+        stub_const("AdminCable", new_namespace)
+
+        expect {
+          described_class.application(namespace: AdminCable, protocol: :raw_websocket_json)
+        }.to raise_error(ArgumentError, "Namespace AdminCable is already registered with a different protocol.")
+
+        expect {
+          described_class.application(namespace: AdminCable, protocol: :actioncable_v1_json)
+        }.not_to raise_error
+      end
+
+      it "allows registering different namespaces with different protocols" do
+        stub_const("AdminCable", Module.new)
+        described_class.application(namespace: Object, protocol: :actioncable_v1_json)
+
+        expect {
+          described_class.application(namespace: AdminCable, protocol: :raw_websocket_json)
+        }.not_to raise_error
+      end
+    end
   end
 
   describe ".__protocol_for" do
@@ -51,10 +136,12 @@ RSpec.describe Rage::Cable do
       allow(Rage.config.cable).to receive(:middlewares).and_return([])
       allow(Rage::Cable::Protocols::ActioncableV1Json).to receive(:init)
       described_class.__protocols.clear
+      described_class.__namespace_registry.reset
     end
 
     after do
       described_class.__protocols.clear
+      described_class.__namespace_registry.reset
     end
 
     it "returns 'Rage::Cable' when namespace is Object" do

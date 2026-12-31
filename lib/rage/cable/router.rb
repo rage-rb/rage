@@ -4,11 +4,13 @@ class Rage::Cable::Router
   # @private
   # @param protocol [Rage::Cable::Protocols::Base]
   # @param namespace [Module]
-  def initialize(protocol, namespace)
+  # @param namespace_registry [Rage::Cable::NamespaceRegistry]
+  def initialize(protocol, namespace, namespace_registry = Rage::Cable.__namespace_registry)
     # Hash<String(channel name) => Proc(new channel instance)>
     @channels_map = {}
     @protocol = protocol
     @namespace = namespace
+    @namespace_registry = namespace_registry
     init_connection_class
   end
 
@@ -45,13 +47,9 @@ class Rage::Cable::Router
   # @return [:subscribed] if the subscription was accepted
   def process_subscription(connection, env, identifier, channel_name, params)
     channel_class = @channels_map[channel_name] || begin
-      begin
-        klass = @namespace.const_get(channel_name, false) unless channel_name.start_with?("::")
-      rescue NameError
-        nil
-      end
+      klass = resolve_channel_class(channel_name)
 
-      if klass.nil? || !klass.ancestors.include?(Rage::Cable::Channel)
+      if klass.nil?
         Rage.logger.debug { "Subscription class not found: #{channel_name}" }
         return :invalid
       end
@@ -136,12 +134,38 @@ class Rage::Cable::Router
 
   # @private
   def reset
-    @namespace = Object.const_get(@namespace.name) if @namespace.name
+    if @namespace.name
+      old_namespace = @namespace
+      @namespace = Object.const_get(@namespace.name)
+      @namespace_registry.replace(old_namespace, @namespace) unless @namespace.equal?(old_namespace)
+    end
+
     @channels_map.clear
     init_connection_class
   end
 
   private
+
+  def resolve_channel_class(channel_name)
+    return nil unless channel_name.is_a?(String) && !channel_name.empty?
+
+    current = @namespace
+    channel_name.split("::", -1).each do |segment|
+      return nil if segment.empty? || !current.is_a?(Module)
+      return nil unless current.const_defined?(segment, false)
+
+      current = current.const_get(segment, false)
+      return nil if current.equal?(Object) || current.equal?(BasicObject)
+      return nil if current.is_a?(Module) && @namespace_registry.isolated_namespace?(current, @namespace)
+    end
+
+    return nil if current.equal?(Rage::Cable::Channel) || !current.respond_to?(:ancestors) || !current.ancestors.include?(Rage::Cable::Channel)
+    return nil unless @namespace_registry.owned_by?(current, @namespace)
+
+    current
+  rescue NameError
+    nil
+  end
 
   def init_connection_class
     @connection_class = if @namespace.const_defined?("RageCable::Connection", false)
